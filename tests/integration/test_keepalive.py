@@ -51,10 +51,8 @@ def test_api_service_images_outlast_the_ingress_keepalive(path):
     assert int(match.group(1)) > INGRESS_UPSTREAM_KEEPALIVE_S
 
 
-@pytest.mark.parametrize(
-    "path",
-    ["coordinator/gunicorn.conf.py", "storage_node/gunicorn.conf.py", "services/matching_service/gunicorn.conf.py"],
-)
+# The Go coordinator and storage node check theirs in internal/httpx/server_test.go.
+@pytest.mark.parametrize("path", ["services/matching_service/gunicorn.conf.py"])
 def test_gunicorn_configs_outlast_the_ingress_keepalive(path):
     settings = runpy.run_path(str(REPO_ROOT / path))
     assert settings.get("keepalive", 2) > INGRESS_UPSTREAM_KEEPALIVE_S
