@@ -46,9 +46,28 @@ def error_response(status: int, code: str, message: str, **extra: Any):
     return jsonify({"error": {"code": code, "message": message, **extra}}), status
 
 
+# Integers in bodies and query strings must fit in a signed 64-bit integer,
+# the range of a SQLite INTEGER column.
+MAX_INTEGER = 2**63 - 1
+
+
+def _no_constants(name: str):
+    raise ValueError(f"{name} is not standard JSON")
+
+
 def json_body() -> dict:
-    """The request body as a JSON object, or a 400."""
-    body = request.get_json(force=True, silent=True)
+    """The request body as a JSON object, or a 400.
+
+    Strict, so that every implementation of the contract accepts exactly the
+    same bodies: UTF-8 without a byte order mark, standard JSON (no NaN or
+    Infinity), and no lone surrogate escape anywhere, since that is not
+    valid Unicode. The Content-Type header is not checked.
+    """
+    try:
+        body = json.loads(request.get_data().decode("utf-8"), parse_constant=_no_constants)
+        json.dumps(body, ensure_ascii=False).encode("utf-8")  # raises on a lone surrogate
+    except (ValueError, RecursionError):  # includes UnicodeError and JSONDecodeError
+        raise invalid("body must be a JSON object in UTF-8") from None
     if not isinstance(body, dict):
         raise invalid("body must be a JSON object")
     return body
