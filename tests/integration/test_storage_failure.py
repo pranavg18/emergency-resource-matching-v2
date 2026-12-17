@@ -78,7 +78,12 @@ def test_digest_lists_every_row_with_the_contract_hash(start_storage_node):
 
 @pytest.mark.parametrize(
     "body",
-    [{}, {"source_url": "node:8080"}, {"source_url": "http://x:1", "final": "yes"}],
+    [
+        {},
+        {"source_url": "node:8080"},
+        {"source_url": "http://x:1", "final": "yes"},
+        {"source_url": "http://x:1", "epoch": 2**63},
+    ],
 )
 def test_sync_run_rejects_bad_input(start_storage_node, body):
     node = start_storage_node(node_id="s1-b", shard=1)
