@@ -1,0 +1,310 @@
+package coordinator
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
+)
+
+// MaxNodeIDLength bounds node ids, in characters.
+const MaxNodeIDLength = 64
+
+// QuietPaths are polled every few seconds and logged at DEBUG.
+var QuietPaths = map[string]bool{
+	"/healthz": true, "/readyz": true, "/internal/nodes/heartbeat": true, "/internal/stats": true,
+}
+
+// API serves the coordinator's routes.
+type API struct {
+	Config   Config
+	Registry *Registry
+	Router   *Router
+	Client   *http.Client
+}
+
+// Routes returns the coordinator's router. Wrap it with httpx.Wrap.
+func (a *API) Routes() *httpx.Router {
+	rt := &httpx.Router{}
+	rt.Handle("GET", "/healthz", a.healthz)
+	rt.Handle("GET", "/readyz", a.readyz)
+	rt.Handle("POST", "/internal/nodes/register", a.register)
+	rt.Handle("POST", "/internal/nodes/heartbeat", a.heartbeat)
+	rt.Handle("PUT", "/data/{key}", a.putData)
+	rt.Handle("GET", "/data/{key}", a.getData)
+	rt.Handle("DELETE", "/data/{key}", a.deleteData)
+	rt.Handle("GET", "/data", a.scanData)
+	rt.Handle("GET", "/cluster", a.cluster)
+	return rt
+}
+
+// reply writes v, or err as an error response; anything that is not already
+// an *httpx.Error is logged and becomes a 500.
+func reply(w http.ResponseWriter, r *http.Request, v any, err error) {
+	if err == nil {
+		if raw, ok := v.(json.RawMessage); ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, v)
+		return
+	}
+	var apiErr *httpx.Error
+	if !errors.As(err, &apiErr) {
+		httpx.Logger(r.Context()).Error("unhandled error", "exc", err.Error())
+		apiErr = httpx.Internal()
+	}
+	httpx.WriteError(w, apiErr)
+}
+
+func (a *API) healthz(w http.ResponseWriter, r *http.Request) {
+	reply(w, r, map[string]string{"status": "ok"}, nil)
+}
+
+// readyz: the coordinator holds no state it must load first, so it is ready
+// once serving.
+func (a *API) readyz(w http.ResponseWriter, r *http.Request) {
+	reply(w, r, map[string]string{"status": "ready"}, nil)
+}
+
+func nodeID(body httpx.Object) (string, error) {
+	id, ok := body.String("node_id")
+	if !ok || strings.TrimSpace(id) == "" || utf8.RuneCountInString(id) > MaxNodeIDLength {
+		return "", httpx.Invalid("node_id must be a non-empty string of at most %d characters", MaxNodeIDLength)
+	}
+	return id, nil
+}
+
+func (a *API) register(w http.ResponseWriter, r *http.Request) {
+	body, apiErr := httpx.ReadObject(r)
+	if apiErr != nil {
+		reply(w, r, nil, apiErr)
+		return
+	}
+	id, err := nodeID(body)
+	if err != nil {
+		reply(w, r, nil, err)
+		return
+	}
+	shard, ok := body.Int("shard", 0)
+	if !ok || shard >= int64(a.Registry.ShardCount()) {
+		reply(w, r, nil, httpx.Invalid("shard must be an integer between 0 and %d", a.Registry.ShardCount()-1))
+		return
+	}
+	url, ok := body.String("url")
+	if !ok || !(strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://")) {
+		reply(w, r, nil, httpx.Invalid("url must be an http(s) URL"))
+		return
+	}
+	maxVersion := int64(0)
+	if body.Has("max_version") { // absent means 0; null is not an integer
+		if maxVersion, ok = body.Int("max_version", 0); !ok {
+			reply(w, r, nil, httpx.Invalid("max_version must be an integer >= 0"))
+			return
+		}
+	}
+	node, err := a.Registry.Register(id, int(shard), strings.TrimRight(url, "/"), maxVersion)
+	var conflict *RegistryError
+	if errors.As(err, &conflict) {
+		reply(w, r, nil, httpx.Invalid("%s", conflict.Message))
+		return
+	}
+	reply(w, r, map[string]any{
+		"node_id":               node.NodeID,
+		"state":                 node.State,
+		"role":                  node.Role,
+		"heartbeat_interval_ms": a.Config.HeartbeatIntervalMS,
+	}, err)
+}
+
+func (a *API) heartbeat(w http.ResponseWriter, r *http.Request) {
+	body, apiErr := httpx.ReadObject(r)
+	if apiErr != nil {
+		reply(w, r, nil, apiErr)
+		return
+	}
+	id, err := nodeID(body)
+	if err != nil {
+		reply(w, r, nil, err)
+		return
+	}
+	node, err := a.Registry.Heartbeat(id)
+	if errors.Is(err, ErrUnknownNode) {
+		reply(w, r, nil, httpx.NewError(http.StatusNotFound, "UNKNOWN_NODE", "%s is not registered; register again", id))
+		return
+	}
+	reply(w, r, map[string]string{"state": node.State, "role": node.Role}, err)
+}
+
+// --- Data API: the only storage interface the services see ----------------
+
+func checkedKey(r *http.Request) (string, error) {
+	key := r.PathValue("key")
+	if !contract.ValidKey(key) {
+		return "", httpx.Invalid("malformed key %q", key)
+	}
+	return key, nil
+}
+
+func (a *API) putData(w http.ResponseWriter, r *http.Request) {
+	key, err := checkedKey(r)
+	if err != nil {
+		reply(w, r, nil, err)
+		return
+	}
+	body, apiErr := httpx.ReadObject(r)
+	if apiErr != nil {
+		reply(w, r, nil, apiErr)
+		return
+	}
+	value, ok := body.String("value")
+	if !ok {
+		reply(w, r, nil, httpx.Invalid("value must be a string holding the record's JSON text"))
+		return
+	}
+	if value == "" {
+		reply(w, r, nil, httpx.Invalid("value must not be empty"))
+		return
+	}
+	var ifVersion *int64
+	if !body.IsNull("if_version") {
+		v, ok := body.Int("if_version", 0)
+		if !ok {
+			reply(w, r, nil, httpx.Invalid("if_version must be an integer >= 0"))
+			return
+		}
+		ifVersion = &v
+	}
+	result, err := a.Router.Put(r.Context(), key, value, ifVersion)
+	reply(w, r, result, err)
+}
+
+func (a *API) getData(w http.ResponseWriter, r *http.Request) {
+	key, err := checkedKey(r)
+	if err != nil {
+		reply(w, r, nil, err)
+		return
+	}
+	envelope, err := a.Router.Get(r.Context(), key)
+	reply(w, r, envelope, err)
+}
+
+func (a *API) deleteData(w http.ResponseWriter, r *http.Request) {
+	key, err := checkedKey(r)
+	if err != nil {
+		reply(w, r, nil, err)
+		return
+	}
+	var ifVersion *int64
+	if q := r.URL.Query(); q.Has("if_version") {
+		v, ok := httpx.QueryInt(q.Get("if_version"))
+		if !ok {
+			reply(w, r, nil, httpx.Invalid("if_version must be an integer >= 0"))
+			return
+		}
+		ifVersion = &v
+	}
+	result, err := a.Router.Delete(r.Context(), key, ifVersion)
+	reply(w, r, result, err)
+}
+
+func (a *API) scanData(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	prefix := q.Get("prefix")
+	if !q.Has("prefix") || !contract.ValidPrefix(prefix) {
+		reply(w, r, nil, httpx.Invalid("prefix must be one of %s", strings.Join(contract.ScanPrefixes, ", ")))
+		return
+	}
+	filters := map[string]string{}
+	for _, name := range []string{"type", "status"} {
+		if !q.Has(name) {
+			continue
+		}
+		if q.Get(name) == "" {
+			reply(w, r, nil, httpx.Invalid("%s must not be empty", name))
+			return
+		}
+		filters[name] = q.Get(name)
+	}
+	result, err := a.Router.Scan(r.Context(), prefix, filters)
+	reply(w, r, result, err)
+}
+
+// --- GET /cluster --------------------------------------------------------
+
+type nodeView struct {
+	NodeID        string          `json:"node_id"`
+	URL           string          `json:"url"`
+	State         string          `json:"state"`
+	Role          string          `json:"role"`
+	LastHeartbeat string          `json:"last_heartbeat"`
+	Keys          json.RawMessage `json:"keys"`
+}
+
+type shardView struct {
+	Shard   int        `json:"shard"`
+	Primary *string    `json:"primary"`
+	InSync  []string   `json:"in_sync"`
+	Nodes   []nodeView `json:"nodes"`
+}
+
+var null = json.RawMessage("null")
+
+// keyCount asks a node for its live key count; null if it is DOWN or does not
+// answer.
+func (a *API) keyCount(r *http.Request, node NodeInfo) json.RawMessage {
+	if node.State == Down {
+		return null
+	}
+	stats, err := callNode(r.Context(), a.Client, http.MethodGet, node.URL, "/internal/stats", nil, nil, NodeCallTimeout)
+	if err != nil || stats.Status != http.StatusOK {
+		return null
+	}
+	if keys, ok := stats.Body["keys"]; ok {
+		return keys
+	}
+	return null
+}
+
+func (a *API) cluster(w http.ResponseWriter, r *http.Request) {
+	shards := a.Registry.Snapshot()
+	counts := map[string]json.RawMessage{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, shard := range shards {
+		for _, node := range shard.Nodes {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				keys := a.keyCount(r, node)
+				mu.Lock()
+				counts[node.NodeID] = keys
+				mu.Unlock()
+			}()
+		}
+	}
+	wg.Wait()
+	views := make([]shardView, 0, len(shards))
+	for _, shard := range shards {
+		view := shardView{Shard: shard.Shard, InSync: shard.InSync, Nodes: []nodeView{}}
+		if shard.Primary != "" {
+			primary := shard.Primary
+			view.Primary = &primary
+		}
+		for _, node := range shard.Nodes {
+			view.Nodes = append(view.Nodes, nodeView{
+				NodeID: node.NodeID, URL: node.URL, State: node.State, Role: node.Role,
+				LastHeartbeat: contract.FormatTime(node.LastHeartbeat), Keys: counts[node.NodeID],
+			})
+		}
+		views = append(views, view)
+	}
+	reply(w, r, map[string]any{"shards": views}, nil)
+}
