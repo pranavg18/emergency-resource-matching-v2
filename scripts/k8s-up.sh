@@ -46,8 +46,10 @@ build() {  # build <image> <dockerfile> <context>
   minikube -p "$PROFILE" image load --overwrite=true "$1:$TAG"
 }
 
-build emergency/coordinator coordinator/Dockerfile coordinator
-build emergency/storage-node storage_node/Dockerfile storage_node
+# The storage layer is Go; both binaries build from the repository root, where
+# the Go module lives.
+build emergency/coordinator cmd/coordinator/Dockerfile .
+build emergency/storage-node cmd/storage-node/Dockerfile .
 for service in request_service resource_service matching_service; do
   if [ -f "services/$service/Dockerfile" ]; then
     build "emergency/${service//_/-}" "services/$service/Dockerfile" .
