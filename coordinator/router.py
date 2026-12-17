@@ -36,12 +36,19 @@ def _relay(reply: NodeReply) -> ApiError:
     return ApiError(reply.status, code, message, **extra)
 
 
+def _no_constants(name: str):
+    raise ValueError(f"{name} is not standard JSON")
+
+
 def _matches(value: str, filters: dict[str, str]) -> bool:
+    """Whether a stored value passes the scan filters: it must parse as a
+    standard JSON object (no NaN or Infinity) whose top-level fields are
+    strings equal to the filters."""
     if not filters:
         return True
     try:
-        record = json.loads(value)
-    except ValueError:
+        record = json.loads(value, parse_constant=_no_constants)
+    except (ValueError, RecursionError):
         return False
     return isinstance(record, dict) and all(record.get(k) == v for k, v in filters.items())
 
