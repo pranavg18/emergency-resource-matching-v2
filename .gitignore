@@ -16,6 +16,9 @@ venv/
 .env.*
 !.env.example
 
+# Go build output
+bin/
+
 # Storage node data
 *.db
 *.sqlite

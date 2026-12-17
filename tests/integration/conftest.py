@@ -1,8 +1,12 @@
 """Start storage-layer components as real processes and talk to them over HTTP.
 
 These tests never import the coordinator or storage node: they only know a
-base URL. That keeps them valid for any implementation of the contract. To run
-them against another build (for example a Go port), change `_command` below.
+base URL. That keeps them valid for any implementation of the contract.
+
+Which implementation runs is chosen per component by environment variable:
+`STORAGE_LAYER_IMPL` sets both, and `COORDINATOR_IMPL` or `STORAGE_NODE_IMPL`
+override it for one. Each is `python` (the default) or `go`. A Go binary is
+built from `cmd/<component>` into `bin/` once per test session.
 """
 
 from __future__ import annotations
@@ -34,7 +38,34 @@ def _port_in_use(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
-def _command(component: str, port: int) -> list[str]:
+IMPLEMENTATIONS = ("python", "go")
+_IMPL_VARIABLES = {"storage-node": "STORAGE_NODE_IMPL", "coordinator": "COORDINATOR_IMPL"}
+_built: set[str] = set()
+
+
+def implementation(component: str) -> str:
+    impl = os.environ.get(_IMPL_VARIABLES[component]) or os.environ.get("STORAGE_LAYER_IMPL") or "python"
+    if impl not in IMPLEMENTATIONS:
+        raise pytest.UsageError(f"{_IMPL_VARIABLES[component]} must be one of {IMPLEMENTATIONS}, got {impl!r}")
+    return impl
+
+
+def _go_binary(component: str) -> Path:
+    binary = REPO_ROOT / "bin" / component
+    if component not in _built:
+        result = subprocess.run(
+            ["go", "build", "-o", str(binary), f"./cmd/{component}"],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            pytest.fail(f"go build ./cmd/{component} failed:\n{result.stdout}{result.stderr}")
+        _built.add(component)
+    return binary
+
+
+def _command(component: str, port: int, impl: Optional[str] = None) -> list[str]:
+    if (impl or implementation(component)) == "go":
+        return [str(_go_binary(component)), "-listen", f"127.0.0.1:{port}"]
     package = {"storage-node": "storage_node", "coordinator": "coordinator"}[component]
     return [
         sys.executable, "-m", "gunicorn",
@@ -56,9 +87,13 @@ def wait_until(predicate: Callable[[], bool], timeout: float = 10.0, interval: f
 class Server:
     """One component running as a subprocess on a fixed local port."""
 
-    def __init__(self, component: str, env: dict[str, str], log_dir: Path, port: Optional[int] = None):
+    def __init__(
+        self, component: str, env: dict[str, str], log_dir: Path, port: Optional[int] = None,
+        impl: Optional[str] = None,
+    ):
         self.component = component
         self.env = env
+        self.impl = impl  # None: whatever the environment variables choose
         self.port = port or free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.log_path = log_dir / f"{component}-{self.port}.log"
@@ -70,7 +105,7 @@ class Server:
         # Own process group, so stop() and kill() reach gunicorn's worker too,
         # not only its master. A kill then behaves like a container dying.
         self.proc = subprocess.Popen(
-            _command(self.component, self.port),
+            _command(self.component, self.port, self.impl),
             cwd=REPO_ROOT, env=env, stdout=log_file, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
@@ -140,6 +175,7 @@ def start_storage_node(tmp_path, servers):
         shard: int = 0,
         coordinator_url: Optional[str] = None,
         data_dir: Optional[Path] = None,
+        impl: Optional[str] = None,
     ) -> Server:
         port = free_port()
         env = {
@@ -151,7 +187,7 @@ def start_storage_node(tmp_path, servers):
             "COORDINATOR_URL": coordinator_url or f"http://127.0.0.1:{free_port()}",
             "LOG_LEVEL": "DEBUG",
         }
-        server = Server("storage-node", env, tmp_path, port=port)
+        server = Server("storage-node", env, tmp_path, port=port, impl=impl)
         servers.append(server)
         return server.start()
 
