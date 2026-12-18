@@ -74,6 +74,10 @@ def test_default_tag_deploys_dev_images(stubs):
     assert "emergency/resource-service:dev" in images
     assert "rabbitmq:3.13-management" in images
     assert "Done." in result.stdout
+    calls = (stubs / "calls.log").read_text()
+    # The storage layer is built from the Go Dockerfiles, with the repository as context.
+    assert "docker build -q -t emergency/coordinator:dev -f cmd/coordinator/Dockerfile ." in calls
+    assert "docker build -q -t emergency/storage-node:dev -f cmd/storage-node/Dockerfile ." in calls
 
 
 def test_custom_tag_reaches_every_applied_image(stubs):
