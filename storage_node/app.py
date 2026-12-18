@@ -15,14 +15,17 @@ from .config import NodeConfig
 from .heartbeat import HeartbeatClient
 from .sync import SyncFailed, SyncFence, SyncSuperseded, run_sync
 from .store import KEY_PATTERN, SCAN_PREFIXES, NotFound, Record, Store, VersionConflict
-from .web import ApiError, invalid, json_body
+from .web import MAX_INTEGER, ApiError, invalid, json_body
 
 log = logging.getLogger(__name__)
-_DIGITS = re.compile(r"^[0-9]+$")
+
+# Patterns are applied with fullmatch: `$` would also accept a trailing newline.
+_DIGITS = re.compile(r"[0-9]+")
+_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z")
 
 
 def _checked_key(key: str) -> str:
-    if not KEY_PATTERN.match(key):
+    if not KEY_PATTERN.fullmatch(key):
         raise invalid(f"malformed key {key!r}")
     return key
 
@@ -50,12 +53,17 @@ def _flag(name: str) -> bool:
     return lowered == "true"
 
 
+def _is_integer(value, low: int) -> bool:
+    """A JSON integer (not a boolean or a float) between `low` and MAX_INTEGER."""
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= MAX_INTEGER
+
+
 def _body_version(body: dict) -> Optional[int]:
     """`if_version` from a JSON body: absent/null, or an integer >= 0."""
     raw = body.get("if_version")
     if raw is None:
         return None
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+    if not _is_integer(raw, 0):
         raise invalid("if_version must be an integer >= 0")
     return raw
 
@@ -65,24 +73,23 @@ def _query_version() -> Optional[int]:
     raw = request.args.get("if_version")
     if raw is None:
         return None
-    if not _DIGITS.match(raw):
+    significant = raw.lstrip("0") or "0"
+    # The length check comes first: int() refuses strings of thousands of digits.
+    if not _DIGITS.fullmatch(raw) or len(significant) > 19 or int(significant) > MAX_INTEGER:
         raise invalid("if_version must be an integer >= 0")
-    return int(raw)
-
-
-_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+    return int(significant)
 
 
 def _replica_record(key: str, body: dict) -> Record:
     """A row sent by the coordinator, copied from the primary."""
     version = body.get("version")
-    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+    if not _is_integer(version, 1):
         raise invalid("version must be an integer >= 1")
     deleted = body.get("deleted", False)
     if not isinstance(deleted, bool):
         raise invalid("deleted must be true or false")
     updated_at = body.get("updated_at")
-    if not isinstance(updated_at, str) or not _TIMESTAMP.match(updated_at):
+    if not isinstance(updated_at, str) or not _TIMESTAMP.fullmatch(updated_at):
         raise invalid("updated_at must be an RFC 3339 UTC timestamp with milliseconds")
     if deleted:
         if body.get("value", "") != "":
@@ -187,7 +194,7 @@ def create_app(config: Optional[NodeConfig] = None) -> Flask:
         if not isinstance(final, bool):
             raise invalid("final must be true or false")
         epoch = body.get("epoch")
-        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        if not _is_integer(epoch, 0):
             raise invalid("epoch must be an integer >= 0")
         if source_url.rstrip("/") == config.node_url:
             raise invalid("a node cannot sync from itself")

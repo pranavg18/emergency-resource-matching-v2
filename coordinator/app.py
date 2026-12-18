@@ -14,7 +14,7 @@ from .monitor import FailureDetector
 from .registry import DOWN, NodeInfo, Registry, RegistryError, UnknownNode, describe
 from .router import Router
 from .sync import SyncManager
-from .web import ApiError, invalid, json_body
+from .web import MAX_INTEGER, ApiError, invalid, json_body
 
 log = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ def _node_id(body: dict) -> str:
 
 def _int_field(body: dict, name: str, *, default: Any = None, low: int = 0, high: Optional[int] = None) -> int:
     value = body.get(name, default)
-    if isinstance(value, bool) or not isinstance(value, int) or value < low or (high is not None and value > high):
+    if not validation.is_integer(value, low, MAX_INTEGER if high is None else high):
         bounds = f"between {low} and {high}" if high is not None else f">= {low}"
         raise invalid(f"{name} must be an integer {bounds}")
     return value
