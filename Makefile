@@ -9,10 +9,9 @@ logs:
 test:
 	python -m pytest tests/unit -q
 	go test -race ./...
-# The HTTP suite against the Go storage layer (what the images ship).
-# STORAGE_LAYER_IMPL=python make test-integration runs it against Python.
+# The HTTP suite: builds and starts the Go coordinator and storage nodes.
 test-integration:
-	STORAGE_LAYER_IMPL=$${STORAGE_LAYER_IMPL:-go} python -m pytest tests/integration -q
+	python -m pytest tests/integration -q
 go-build:
 	go build -o bin/ ./cmd/...
 lint:

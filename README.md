@@ -4,8 +4,10 @@ A distributed application that accepts emergency requests, registers resources, 
 
 ## Architecture
 
-- Three Flask microservices: requests, resources, and matching.
-- One coordinator with three shards, each backed by two SQLite storage nodes.
+- Three Python (Flask) microservices: requests, resources, and matching.
+- A Go storage layer: one coordinator with three shards, each backed by two
+  storage nodes on SQLite (pure-Go driver, so the images are static, about 20 MB).
+  Services reach it only over HTTP.
 - One RabbitMQ instance for durable matching and release queues.
 - Docker Compose with nginx for local development.
 - Kubernetes on Minikube with an nginx Ingress controller for the demo.
@@ -47,6 +49,8 @@ the containers while preserving data volumes.
 
 ## Test
 
+Requires Python 3.12 and Go 1.27.
+
 macOS/Linux (bash):
 
 ```bash
@@ -54,6 +58,8 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python -m ruff check .
 .venv/bin/python -m pytest tests/unit -q
+go vet ./...
+go test -race ./...
 docker compose config --quiet
 ```
 
@@ -64,16 +70,22 @@ python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python -m ruff check .
 .\.venv\Scripts\python -m pytest tests/unit -q
+go vet ./...
+go test -race ./...
 docker compose config --quiet
 ```
 
-The full process integration suite runs on Linux and macOS (Gunicorn uses POSIX
-signals). Run `.venv/bin/python -m pytest tests -q`. Deployment-script tests also
-need `bash` and `kubectl`; pytest reports them as skipped when either is missing.
-On Windows, run the full suite in a Linux container. The following works in both
-bash and PowerShell; its slim image skips tests that need `kubectl`:
+The full process integration suite runs on Linux and macOS: it sends POSIX
+signals and starts the Go coordinator and storage nodes, which it builds into
+`bin/` once per run. Run `.venv/bin/python -m pytest tests -q`. Deployment-script
+tests also need `bash` and `kubectl`; pytest reports them as skipped when either
+is missing. On Windows, run the full suite in Linux containers: first build the
+Linux binaries into `bin/`, then run the tests. Without Go in the test container,
+the suite uses those prebuilt binaries. Both commands work in bash and
+PowerShell; the slim image skips tests that need `kubectl`:
 
 ```text
+docker run --rm --mount "type=bind,source=.,target=/src" -w /src -e CGO_ENABLED=0 golang:1.27-alpine go build -o bin/ ./cmd/...
 docker run --rm --mount "type=bind,source=.,target=/app,readonly" -w /app python:3.12-slim sh -c "pip install -r requirements-dev.txt && PYTHONDONTWRITEBYTECODE=1 python -m pytest tests -q -p no:cacheprovider"
 ```
 
@@ -227,7 +239,8 @@ SHARD=1 bash scripts/demo-storage-failure.sh
 
 The script shows the cluster before, during and after a storage-node outage.
 It scales the chosen shard's primary StatefulSet to zero; the coordinator marks
-that node DOWN after about six seconds of missed heartbeats and promotes the
+that node DOWN within about six seconds of missed heartbeats (at once if a read
+or write reaches it first) and promotes the
 in-sync replica, and reads and writes on the shard keep working. It then scales
 the node back to one: the node syncs the writes it missed, rejoins as the
 replica (the roles have swapped), and the script reads those writes directly
