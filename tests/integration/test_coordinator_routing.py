@@ -136,11 +136,12 @@ def test_scan_filters_match_string_fields_only(cluster):
         "request:11111111-1111-4111-8111-111111111111": '{"type":"water"}',
         "request:22222222-2222-4222-8222-222222222222": '{"type":1}',
         "request:44444444-4444-4444-8444-444444444444": '["type","water"]',
+        "request:55555555-5555-4555-8555-555555555555": '{"type":"water","n":NaN}',  # not standard JSON
         "resource:33333333-3333-4333-8333-333333333333": "not json at all",
     }
     for key, value in records.items():
         put(cluster.url, key, value)
-    assert scan(cluster.url, prefix="request:").json()["count"] == 3  # no filter: every live record
+    assert scan(cluster.url, prefix="request:").json()["count"] == 4  # no filter: every live record
     assert [r["key"] for r in scan(cluster.url, prefix="request:", type="water").json()["records"]] == [
         "request:11111111-1111-4111-8111-111111111111"
     ]
