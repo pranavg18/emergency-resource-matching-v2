@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -58,5 +59,36 @@ func TestAWriteIsAcknowledgedOnlyIfEveryInSyncNodeHasIt(t *testing.T) {
 	rt, _ = newTestPair(t, restarts, broken)
 	if _, err := rt.Put(context.Background(), shard1Key, "{}", nil); err == nil {
 		t.Error("acknowledged a write that the only in-sync node lacks")
+	}
+}
+
+func TestAWriteIsNotAcknowledgedWhileTheInSyncSetCannotBeSaved(t *testing.T) {
+	rt, r := newTestPair(t, ok, broken)
+	full := false
+	var saved [][]string
+	r.Restore(nil, func(sets [][]string) error {
+		if full {
+			return errors.New("disk full")
+		}
+		saved = sets
+		return nil
+	})
+	if err := r.Persist(); err != nil {
+		t.Fatal(err)
+	}
+
+	full = true // s1-b misses this write, and the set on disk still names it
+	if _, err := rt.Put(context.Background(), shard1Key, "{}", nil); err == nil {
+		t.Error("put: acknowledged, but s1-b could lead after a restart")
+	}
+	if _, err := rt.Delete(context.Background(), shard1Key, nil); err == nil {
+		t.Error("delete: acknowledged, but s1-b could lead after a restart")
+	}
+	full = false
+	if _, err := rt.Put(context.Background(), shard1Key, "{}", nil); err != nil {
+		t.Errorf("put after the disk recovered: %v", err)
+	}
+	if len(saved[1]) != 1 || saved[1][0] != "s1-a" {
+		t.Errorf("saved set = %v, want [s1-a]", saved[1])
 	}
 }

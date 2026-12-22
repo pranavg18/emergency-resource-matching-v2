@@ -183,5 +183,10 @@ func (m *SyncManager) attemptOnce(nodeID string) outcome {
 		return retry
 	}
 	m.registry.MarkInSync(nodeID)
+	// Saved now rather than at the next write, so that this node may also lead
+	// after a restart. If it fails, the node is in sync all the same.
+	if err := m.registry.Persist(); err != nil {
+		m.logger.Error(fmt.Sprintf("%s is in sync, but: %v", nodeID, err))
+	}
 	return done
 }

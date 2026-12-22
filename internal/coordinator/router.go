@@ -177,8 +177,9 @@ func (rt *Router) onPrimaryLocked(ctx context.Context, shard int, method, path s
 // serve reads again; the write stands without it.
 //
 // A node may restart and register again while the write runs, which can change
-// the primary and the in-sync set. So the last step checks what
-// acknowledging a write promises: every in-sync node has it.
+// the primary and the in-sync set. So the last steps check what acknowledging
+// a write promises: every in-sync node has it, and the set on disk names no
+// node that lacks it, so it also survives a coordinator restart.
 func (rt *Router) replicateLocked(ctx context.Context, shard int, writer, key string, row replicaRow) error {
 	holders := map[string]bool{writer: true}
 	for _, replica := range rt.registry.Others(shard, writer) {
@@ -194,6 +195,10 @@ func (rt *Router) replicateLocked(ctx context.Context, shard int, writer, key st
 	}
 	if !rt.registry.InSyncWithin(shard, holders) {
 		return unavailable(shard, "its nodes changed during the write")
+	}
+	if err := rt.registry.Persist(); err != nil {
+		httpx.Logger(ctx).Error("write not acknowledged", "exc", err.Error())
+		return unavailable(shard, "cannot save which nodes hold every write")
 	}
 	return nil
 }
