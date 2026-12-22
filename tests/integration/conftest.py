@@ -10,6 +10,8 @@ container), prebuilt binaries already in `bin/` are used.
 
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import signal
 import socket
@@ -142,6 +144,17 @@ class Server:
             return self.log_path.read_text(errors="replace")[-4000:]
         except FileNotFoundError:
             return "(no log output)"
+
+
+def send_exactly(server: Server, method: str, target: str) -> tuple[int, dict]:
+    """Status and JSON body for a target sent byte for byte; `requests` would re-encode a malformed one."""
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+    try:
+        conn.request(method, target)
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
 
 
 @pytest.fixture

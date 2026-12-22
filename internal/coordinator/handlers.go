@@ -203,7 +203,7 @@ func (a *API) deleteData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var ifVersion *int64
-	if q := r.URL.Query(); q.Has("if_version") {
+	if q := httpx.Query(r); q.Has("if_version") {
 		v, ok := httpx.QueryInt(q.Get("if_version"))
 		if !ok {
 			reply(w, r, nil, httpx.Invalid("if_version must be an integer >= 0"))
@@ -216,7 +216,7 @@ func (a *API) deleteData(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) scanData(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	q := httpx.Query(r)
 	prefix := q.Get("prefix")
 	if !q.Has("prefix") || !contract.ValidPrefix(prefix) {
 		reply(w, r, nil, httpx.Invalid("prefix must be one of %s", strings.Join(contract.ScanPrefixes, ", ")))

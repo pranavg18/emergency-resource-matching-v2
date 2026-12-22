@@ -83,7 +83,7 @@ func bodyVersion(body httpx.Object) (*int64, error) {
 
 // queryVersion is if_version from the query string.
 func queryVersion(r *http.Request) (*int64, error) {
-	q := r.URL.Query()
+	q := httpx.Query(r)
 	if !q.Has("if_version") {
 		return nil, nil
 	}
@@ -96,7 +96,7 @@ func queryVersion(r *http.Request) (*int64, error) {
 
 // flag reads a true/false query parameter in any letter case; absent is false.
 func flag(r *http.Request, name string) (bool, error) {
-	q := r.URL.Query()
+	q := httpx.Query(r)
 	if !q.Has(name) {
 		return false, nil
 	}
@@ -286,8 +286,9 @@ func (a *API) putReplica(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) scanData(w http.ResponseWriter, r *http.Request) {
-	prefix := r.URL.Query().Get("prefix")
-	if !r.URL.Query().Has("prefix") || !contract.ValidPrefix(prefix) {
+	q := httpx.Query(r)
+	prefix := q.Get("prefix")
+	if !q.Has("prefix") || !contract.ValidPrefix(prefix) {
 		fail(w, r, httpx.Invalid("prefix must be one of %s", strings.Join(contract.ScanPrefixes, ", ")))
 		return
 	}

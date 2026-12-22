@@ -2,6 +2,8 @@ package httpx
 
 import (
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -64,6 +66,25 @@ func TestQueryInt(t *testing.T) {
 		"9223372036854775808": false, "-1": false, "1.0": false, "": false, "1\n": false, "١": false} {
 		if _, ok := QueryInt(raw); ok != want {
 			t.Errorf("QueryInt(%q) ok = %v, want %v", raw, ok, want)
+		}
+	}
+}
+
+func TestQueryDropsNoParameter(t *testing.T) {
+	for raw, want := range map[string]url.Values{
+		"":                             {},
+		"if_version=3":                 {"if_version": {"3"}},
+		"if%5Fversion=%33&type=a+b%3B": {"if_version": {"3"}, "type": {"a b;"}},
+		"type=water&type=food&&status": {"type": {"water", "food"}, "status": {""}},
+		"if_version=%zz":               {"if_version": {"%zz"}},
+		"if_version=1%":                {"if_version": {"1%"}},
+		"if_version=1;x=2":             {"if_version": {"1;x=2"}},
+		"a=%zz&if_version=3":           {"a": {"%zz"}, "if_version": {"3"}},
+		// net/url gives up on the whole string above 10000 parameters.
+		"if_version=3" + strings.Repeat("&", 10001): {"if_version": {"3"}},
+	} {
+		if got := Query(httptest.NewRequest("GET", "/?"+raw, nil)); !reflect.DeepEqual(got, want) {
+			t.Errorf("Query(%.40q) = %v, want %v", raw, got, want)
 		}
 	}
 }

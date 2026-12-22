@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -172,6 +174,30 @@ func (o Object) Int(name string, low int64) (int64, bool) {
 		return 0, false
 	}
 	return v, true
+}
+
+// Query returns the request's query parameters without dropping any. Use it
+// instead of r.URL.Query(), which silently leaves out a parameter that is
+// malformed or contains a `;`, so a bad if_version would become an
+// unconditional delete. Here only `&` separates parameters, and one that does
+// not decode is kept as it was sent, for the handler to refuse.
+func Query(r *http.Request) url.Values {
+	params := url.Values{}
+	for _, pair := range strings.Split(r.URL.RawQuery, "&") {
+		if pair == "" {
+			continue
+		}
+		name, value, _ := strings.Cut(pair, "=")
+		params.Add(unescape(name), unescape(value))
+	}
+	return params
+}
+
+func unescape(s string) string {
+	if decoded, err := url.QueryUnescape(s); err == nil {
+		return decoded
+	}
+	return s
 }
 
 var digits = regexp.MustCompile(`^[0-9]+$`)
