@@ -12,13 +12,19 @@ from typing import Optional
 from flask import request
 
 from .sharding import KEY_PATTERN, SCAN_PREFIXES
-from .web import invalid
+from .web import MAX_INTEGER, invalid
 
-_DIGITS = re.compile(r"^[0-9]+$")
+# Patterns are applied with fullmatch: `$` would also accept a trailing newline.
+_DIGITS = re.compile(r"[0-9]+")
+
+
+def is_integer(value, low: int, high: int = MAX_INTEGER) -> bool:
+    """A JSON integer (not a boolean or a float) between `low` and `high`."""
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
 
 
 def checked_key(key: str) -> str:
-    if not KEY_PATTERN.match(key):
+    if not KEY_PATTERN.fullmatch(key):
         raise invalid(f"malformed key {key!r}")
     return key
 
@@ -40,7 +46,7 @@ def body_version(body: dict) -> Optional[int]:
     raw = body.get("if_version")
     if raw is None:
         return None
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+    if not is_integer(raw, 0):
         raise invalid("if_version must be an integer >= 0")
     return raw
 
@@ -49,9 +55,11 @@ def query_version() -> Optional[int]:
     raw = request.args.get("if_version")
     if raw is None:
         return None
-    if not _DIGITS.match(raw):
+    significant = raw.lstrip("0") or "0"
+    # The length check comes first: int() refuses strings of thousands of digits.
+    if not _DIGITS.fullmatch(raw) or len(significant) > 19 or int(significant) > MAX_INTEGER:
         raise invalid("if_version must be an integer >= 0")
-    return int(raw)
+    return int(significant)
 
 
 def scan_prefix() -> str:

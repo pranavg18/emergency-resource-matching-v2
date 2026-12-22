@@ -67,12 +67,36 @@ def test_primary_write_continues_from_a_replicated_version(node):
         {"value": "{}", "version": 1, "deleted": False},
         {"value": "{}", "version": 1, "deleted": True, "updated_at": TS},
         {"value": "", "version": 1, "deleted": False, "updated_at": TS},
+        {"value": "{}", "version": 2**63, "deleted": False, "updated_at": TS},
+        {"value": "{}", "version": 1, "deleted": False, "updated_at": "٢٠٢٦-11-17T09:30:00.123Z"},
+        {"value": "{}", "version": 1, "deleted": False, "updated_at": TS + "\n"},
     ],
+    ids=["version-0", "version-bool", "deleted-string", "offset-not-z", "no-updated-at", "tombstone-with-value",
+         "empty-value", "version-too-big", "non-ascii-digits", "trailing-newline"],
 )
 def test_bad_replica_rows_are_400(node, row):
     response = replica_put(node, KEY, **row)
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "INVALID_REQUEST"
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"value": "{}", "version": 2**63 - 1, "deleted": False, "updated_at": TS},
+        {"value": "{}", "version": 3, "updated_at": TS},  # deleted defaults to false
+        {"version": 3, "deleted": True, "updated_at": TS},  # a tombstone may omit its value
+    ],
+    ids=["largest-version", "deleted-omitted", "tombstone-without-value"],
+)
+def test_lenient_but_valid_replica_rows_are_applied(node, row):
+    response = replica_put(node, KEY, **row)
+    assert response.status_code == 200
+    assert response.json() == {"key": KEY, "version": row["version"], "applied": True}
+    stored = raw(node, KEY)
+    assert stored["version"] == row["version"]
+    assert stored["deleted"] is row.get("deleted", False)
+    assert stored["value"] == row.get("value", "")
 
 
 # --- Fan-out through the coordinator ------------------------------------------

@@ -82,6 +82,10 @@ def test_heartbeat_from_unknown_node_is_404(coordinator):
         {"node_id": "s0-a", "shard": 0, "url": "x:1"},
         {"node_id": "s0-a", "shard": 0},
         {"node_id": "s0-a", "shard": 0, "url": "http://x:1", "max_version": -1},
+        {"node_id": "s0-a", "shard": 0, "url": "http://x:1", "max_version": 2**63},
+        {"node_id": "s0-a", "shard": 0, "url": "http://x:1", "max_version": 1.0},
+        {"node_id": "x" * 65, "shard": 0, "url": "http://x:1"},
+        {"node_id": "   ", "shard": 0, "url": "http://x:1"},
     ],
 )
 def test_invalid_registration_is_400(coordinator, body):

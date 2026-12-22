@@ -129,6 +129,26 @@ def test_scan_merges_every_shard_and_filters(cluster):
     assert scan(cluster.url, prefix="resource:").json()["count"] == 1
 
 
+def test_scan_filters_match_string_fields_only(cluster):
+    """A filter keeps a record only if its value is a JSON object whose
+    top-level field is a string equal to the parameter."""
+    records = {
+        "request:11111111-1111-4111-8111-111111111111": '{"type":"water"}',
+        "request:22222222-2222-4222-8222-222222222222": '{"type":1}',
+        "request:44444444-4444-4444-8444-444444444444": '["type","water"]',
+        "resource:33333333-3333-4333-8333-333333333333": "not json at all",
+    }
+    for key, value in records.items():
+        put(cluster.url, key, value)
+    assert scan(cluster.url, prefix="request:").json()["count"] == 3  # no filter: every live record
+    assert [r["key"] for r in scan(cluster.url, prefix="request:", type="water").json()["records"]] == [
+        "request:11111111-1111-4111-8111-111111111111"
+    ]
+    assert scan(cluster.url, prefix="request:", type="1").json()["count"] == 0
+    assert scan(cluster.url, prefix="resource:").json()["count"] == 1
+    assert scan(cluster.url, prefix="resource:", type="water").json()["count"] == 0
+
+
 @pytest.mark.parametrize("params", [{}, {"prefix": "order:"}, {"prefix": "request:", "type": ""}])
 def test_scan_rejects_bad_parameters(cluster, params):
     assert scan(cluster.url, **params).status_code == 400
@@ -156,7 +176,9 @@ def test_shard_without_nodes_is_503(start_coordinator):
         (KEY, {"value": {"nested": True}}),
         (KEY, {"value": "{}", "if_version": -1}),
         (KEY, {"value": "{}", "if_version": "1"}),
+        (KEY, {"value": "{}", "if_version": 2**63}),
         (KEY, {}),
+        (KEY + "%0A", {"value": "{}"}),
     ],
 )
 def test_bad_writes_are_rejected_before_routing(start_coordinator, key, body):
@@ -164,6 +186,33 @@ def test_bad_writes_are_rejected_before_routing(start_coordinator, key, body):
     response = requests.put(f"{coordinator.url}/data/{key}", json=body, timeout=5)
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "INVALID_REQUEST"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"value":"{}","extra":NaN}',
+        '{"value":"{}"}'.encode("utf-16"),
+        b'{"value":"\xff"}',
+        b'{"value":"{}","extra":"\\ud800"}',
+    ],
+    ids=["nan", "utf-16", "invalid-utf-8", "lone-surrogate-elsewhere"],
+)
+def test_non_standard_bodies_are_rejected_before_routing(start_coordinator, raw):
+    coordinator = start_coordinator()
+    for path in (f"/data/{KEY}", "/internal/nodes/register", "/internal/nodes/heartbeat"):
+        method = requests.put if path.startswith("/data") else requests.post
+        response = method(f"{coordinator.url}{path}", data=raw, headers={"Content-Type": "application/json"}, timeout=5)
+        assert response.status_code == 400, path
+        assert response.json()["error"]["code"] == "INVALID_REQUEST"
+
+
+@pytest.mark.parametrize("if_version", ["1\n", str(2**63), "-1", ""])
+def test_bad_delete_versions_and_keys_are_rejected_before_routing(start_coordinator, if_version):
+    coordinator = start_coordinator()
+    assert delete(coordinator.url, KEY, if_version=if_version).status_code == 400
+    assert get(coordinator.url, KEY + "%0A").status_code == 400
+    assert delete(coordinator.url, KEY + "%0A").status_code == 400
 
 
 def test_request_id_reaches_the_nodes_on_writes_reads_and_scans(cluster):

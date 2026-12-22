@@ -10,7 +10,9 @@ import requests
 KEY = "request:11111111-1111-4111-8111-111111111111"
 OTHER_KEY = "request:22222222-2222-4222-8222-222222222222"
 RESOURCE_KEY = "resource:33333333-3333-4333-8333-333333333333"
-TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+# RFC 3339, UTC, exactly milliseconds (contract §1). ASCII digits only.
+TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z")
+MAX_INTEGER = 2**63 - 1  # contract §1: integers must fit in a signed 64-bit integer
 
 
 @pytest.fixture
@@ -36,7 +38,7 @@ def test_first_write_is_version_1(node):
     body = response.json()
     assert body["key"] == KEY
     assert body["version"] == 1
-    assert TIMESTAMP.match(body["updated_at"])
+    assert TIMESTAMP.fullmatch(body["updated_at"])
 
 
 def test_each_write_bumps_the_version(node):
@@ -53,7 +55,7 @@ def test_get_returns_the_envelope(node):
     assert body["value"] == '{"status":"PENDING"}'
     assert body["version"] == 1
     assert body["deleted"] is False
-    assert TIMESTAMP.match(body["updated_at"])
+    assert TIMESTAMP.fullmatch(body["updated_at"])
 
 
 @pytest.mark.parametrize(
@@ -62,6 +64,10 @@ def test_get_returns_the_envelope(node):
         '{"label":"Café","details":"spaces  and\\nnewlines kept"}',
         '{ "b": 1,   "a": 2 }',
         '{"emoji":"🌊","quote":"\\"x\\""}',
+        # Characters some JSON encoders escape differently (<, >, &, U+2028/9):
+        # what must survive is the decoded string, not the escaped form.
+        '{"html":"<b>&amp;</b>","separators":"\u2028\u2029"}',
+        "a\x00b",  # a NUL character is stored and returned like any other
     ],
 )
 def test_value_bytes_round_trip_exactly(node, value):
@@ -85,7 +91,7 @@ def test_delete_leaves_a_tombstone(node):
     assert body["key"] == KEY
     assert body["version"] == 2
     assert body["deleted"] is True
-    assert TIMESTAMP.match(body["updated_at"])
+    assert TIMESTAMP.fullmatch(body["updated_at"])
 
     assert get(node, KEY).status_code == 404
     tombstone = get(node, KEY, include_deleted="true").json()
@@ -121,6 +127,7 @@ def test_include_deleted_must_be_a_boolean(node):
         "order:11111111-1111-4111-8111-111111111111",
         "request:11111111-1111-4111-8111-11111111111G",
         "REQUEST:11111111-1111-4111-8111-111111111111",
+        "request:11111111-1111-4111-8111-111111111111%0A",  # a trailing newline is not part of a key
     ],
 )
 def test_malformed_key_is_400(node, key):
@@ -150,6 +157,31 @@ def test_invalid_json_is_400(node):
         f"{node.url}/internal/data/{KEY}", data="{not json", headers={"Content-Type": "application/json"}, timeout=2
     )
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"value":"{}","extra":NaN}',
+        b'{"value":"{}","extra":Infinity}',
+        b'{"value":"{}","extra":-Infinity}',
+        '{"value":"{}"}'.encode("utf-16"),
+        b'{"value":"\xff"}',  # not UTF-8
+        b'\xef\xbb\xbf{"value":"{}"}',  # UTF-8 byte order mark
+        b'{"value":"{}","extra":"\\udc00"}',  # lone surrogate outside the value
+        b'{"value":"{}"} trailing',
+        b"",
+    ],
+    ids=["nan", "infinity", "minus-infinity", "utf-16", "invalid-utf-8", "bom", "lone-surrogate-elsewhere",
+         "trailing-data", "empty"],
+)
+def test_bodies_must_be_standard_json_in_utf8(node, raw):
+    response = requests.put(
+        f"{node.url}/internal/data/{KEY}", data=raw, headers={"Content-Type": "application/json"}, timeout=2
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_REQUEST"
+    assert get(node, KEY).status_code == 404
 
 
 def test_lone_surrogate_is_400(node):
@@ -217,9 +249,15 @@ def test_null_if_version_is_unconditional(node):
     assert put(node, KEY, '{"n":2}', if_version=None).status_code == 200
 
 
-@pytest.mark.parametrize("bad", ["1", 1.5, -1, True])
+@pytest.mark.parametrize("bad", ["1", 1.5, -1, True, MAX_INTEGER + 1])
 def test_bad_if_version_in_body_is_400(node, bad):
     assert put(node, KEY, '{"n":1}', if_version=bad).status_code == 400
+
+
+def test_largest_if_version_is_a_conflict_not_an_error(node):
+    response = put(node, KEY, '{"n":1}', if_version=MAX_INTEGER)
+    assert response.status_code == 409
+    assert response.json()["error"]["current_version"] == 0
 
 
 def test_delete_with_if_version(node):
@@ -231,7 +269,7 @@ def test_delete_with_if_version(node):
     assert delete(node, KEY, if_version=2).status_code == 200
 
 
-@pytest.mark.parametrize("bad", ["abc", "-1", "1.0", ""])
+@pytest.mark.parametrize("bad", ["abc", "-1", "1.0", "", "1\n", str(MAX_INTEGER + 1)])
 def test_bad_if_version_in_query_is_400(node, bad):
     put(node, KEY, '{"n":1}')
     assert delete(node, KEY, if_version=bad).status_code == 400
