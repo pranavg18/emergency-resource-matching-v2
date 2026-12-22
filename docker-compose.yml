@@ -9,6 +9,9 @@
       "ports": [
         "127.0.0.1:${COORDINATOR_PORT:-8008}:8000"
       ],
+      "volumes": [
+        "coordinator-data:/data"
+      ],
       "healthcheck": {
         "test": [
           "CMD",
@@ -355,6 +358,7 @@
     }
   },
   "volumes": {
+    "coordinator-data": {},
     "rabbitmq-data": {},
     "storage-s0-a-data": {},
     "storage-s0-b-data": {},

@@ -4,7 +4,7 @@ metadata:
   name: coordinator
   labels: {app: coordinator}
 spec:
-  replicas: 1  # exactly one: the registry lives in its memory
+  replicas: 1  # exactly one: it alone decides which node leads a shard
   strategy:
     type: Recreate  # never run two coordinators at once, not even during a rollout
   selector:
@@ -16,19 +16,23 @@ spec:
       securityContext:
         runAsUser: 10001
         runAsNonRoot: true
+        fsGroup: 10001  # makes the volume writable by the image's non-root user
       containers:
         - name: coordinator
           image: emergency/coordinator:dev
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
+          env:
+            - {name: DATA_DIR, value: /data}
           envFrom:
             - configMapRef: {name: storage-config}
           readinessProbe:
             httpGet: {path: /readyz, port: 8000}
             periodSeconds: 5
           livenessProbe:
-            # Lenient: a restart wipes the in-memory registry and in-sync sets.
+            # Lenient: after a restart every node must register again, and all
+            # but one node per shard must sync.
             httpGet: {path: /healthz, port: 8000}
             initialDelaySeconds: 10
             periodSeconds: 10
@@ -37,6 +41,23 @@ spec:
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: coordinator-data}
+---
+# The coordinator's state file: which nodes of each shard hold every
+# acknowledged write. Without it, an outdated node could become primary after
+# a restart, and the newer writes would be lost.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: coordinator-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 16Mi}
 ---
 apiVersion: v1
 kind: Service
