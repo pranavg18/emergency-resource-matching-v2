@@ -10,6 +10,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -30,6 +31,10 @@ CREATE TABLE IF NOT EXISTS kv (
     version    INTEGER NOT NULL,
     deleted    INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+    name  TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 )`
 
 const upsert = `INSERT INTO kv (key, value, version, deleted, updated_at) VALUES (?, ?, ?, ?, ?)
@@ -74,6 +79,7 @@ type Stats struct {
 // Store is safe for concurrent use.
 type Store struct {
 	db  *sql.DB
+	id  string
 	now func() string
 }
 
@@ -94,8 +100,28 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("creating the schema in %s: %w", path, err)
 	}
-	return &Store{db: db, now: contract.Now}, nil
+	s := &Store{db: db, now: contract.Now}
+	if err := s.loadID(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("reading the store id in %s: %w", path, err)
+	}
+	return s, nil
 }
+
+// loadID reads the file's id, and gives it a random one if it has none.
+func (s *Store) loadID() error {
+	return s.write(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT OR IGNORE INTO meta (name, value) VALUES ('store_id', ?)", rand.Text()); err != nil {
+			return err
+		}
+		return tx.QueryRow("SELECT value FROM meta WHERE name = 'store_id'").Scan(&s.id)
+	})
+}
+
+// ID identifies this database file: it stays the same for as long as the file
+// exists, and a new file gets a new one. A node whose id changed has lost its
+// data, whatever it is called.
+func (s *Store) ID() string { return s.id }
 
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
