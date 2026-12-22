@@ -1,0 +1,367 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/store"
+)
+
+// QuietPaths are polled every few seconds and logged at DEBUG.
+var QuietPaths = map[string]bool{
+	"/healthz": true, "/readyz": true, "/internal/nodes/heartbeat": true, "/internal/stats": true,
+}
+
+// API serves the node's routes.
+type API struct {
+	Config Config
+	Store  *store.Store
+	Syncer *Syncer
+}
+
+// Routes returns the node's router. Wrap it with httpx.Wrap.
+func (a *API) Routes() *httpx.Router {
+	rt := &httpx.Router{}
+	rt.Handle("GET", "/healthz", a.healthz)
+	rt.Handle("GET", "/readyz", a.readyz)
+	rt.Handle("PUT", "/internal/data/{key}", a.putData)
+	rt.Handle("GET", "/internal/data/{key}", a.getData)
+	rt.Handle("DELETE", "/internal/data/{key}", a.deleteData)
+	rt.Handle("PUT", "/internal/replica/{key}", a.putReplica)
+	rt.Handle("GET", "/internal/data", a.scanData)
+	rt.Handle("GET", "/internal/sync/digest", a.syncDigest)
+	rt.Handle("POST", "/internal/sync/run", a.syncRun)
+	rt.Handle("GET", "/internal/stats", a.stats)
+	return rt
+}
+
+// fail writes err as an error response; anything that is not already an
+// *httpx.Error is logged and becomes a 500.
+func fail(w http.ResponseWriter, r *http.Request, err error) {
+	var apiErr *httpx.Error
+	if !errors.As(err, &apiErr) {
+		httpx.Logger(r.Context()).Error("unhandled error", "exc", err.Error())
+		apiErr = httpx.Internal()
+	}
+	httpx.WriteError(w, apiErr)
+}
+
+func checkedKey(r *http.Request) (string, error) {
+	key := r.PathValue("key")
+	if !contract.ValidKey(key) {
+		return "", httpx.Invalid("malformed key %q", key)
+	}
+	return key, nil
+}
+
+func checkedValue(body httpx.Object) (string, error) {
+	value, ok := body.String("value")
+	if !ok {
+		return "", httpx.Invalid("value must be a string holding the record's JSON text")
+	}
+	if value == "" {
+		return "", httpx.Invalid("value must not be empty")
+	}
+	return value, nil // ReadObject already refused invalid UTF-8 and lone surrogates
+}
+
+// bodyVersion is if_version from a JSON body: absent or null, or an integer >= 0.
+func bodyVersion(body httpx.Object) (*int64, error) {
+	if body.IsNull("if_version") {
+		return nil, nil
+	}
+	v, ok := body.Int("if_version", 0)
+	if !ok {
+		return nil, httpx.Invalid("if_version must be an integer >= 0")
+	}
+	return &v, nil
+}
+
+// queryVersion is if_version from the query string.
+func queryVersion(r *http.Request) (*int64, error) {
+	q := r.URL.Query()
+	if !q.Has("if_version") {
+		return nil, nil
+	}
+	v, ok := httpx.QueryInt(q.Get("if_version"))
+	if !ok {
+		return nil, httpx.Invalid("if_version must be an integer >= 0")
+	}
+	return &v, nil
+}
+
+// flag reads a true/false query parameter in any letter case; absent is false.
+func flag(r *http.Request, name string) (bool, error) {
+	q := r.URL.Query()
+	if !q.Has(name) {
+		return false, nil
+	}
+	switch strings.ToLower(q.Get(name)) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, httpx.Invalid("%s must be true or false", name)
+}
+
+func notFound(key string) *httpx.Error { return httpx.NotFound("%s does not exist", key) }
+
+func conflict(key string, err *store.VersionConflict) *httpx.Error {
+	e := httpx.NewError(http.StatusConflict, "VERSION_CONFLICT", "%s is at version %d", key, err.Current)
+	e.Extra = map[string]any{"current_version": err.Current}
+	return e
+}
+
+func (a *API) healthz(w http.ResponseWriter, r *http.Request) {
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// readyz is ready once the SQLite file is usable. SYNCING does not matter: the
+// coordinator, not Kubernetes, decides who may serve reads.
+func (a *API) readyz(w http.ResponseWriter, r *http.Request) {
+	if err := a.Store.Ping(r.Context()); err != nil {
+		httpx.WriteJSON(w, http.StatusServiceUnavailable,
+			map[string]string{"status": "not_ready", "reason": "sqlite: " + err.Error()})
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+func (a *API) putData(w http.ResponseWriter, r *http.Request) {
+	key, err := checkedKey(r)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	body, apiErr := httpx.ReadObject(r)
+	if apiErr != nil {
+		fail(w, r, apiErr)
+		return
+	}
+	value, err := checkedValue(body)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	ifVersion, err := bodyVersion(body)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	rec, err := a.Store.Put(key, value, ifVersion)
+	var vc *store.VersionConflict
+	if errors.As(err, &vc) {
+		fail(w, r, conflict(key, vc))
+		return
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Key       string `json:"key"`
+		Version   int64  `json:"version"`
+		UpdatedAt string `json:"updated_at"`
+	}{rec.Key, rec.Version, rec.UpdatedAt})
+}
+
+func (a *API) getData(w http.ResponseWriter, r *http.Request) {
+	key, err := checkedKey(r)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	includeDeleted, err := flag(r, "include_deleted")
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	rec, err := a.Store.Get(key)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	if rec == nil || (rec.Deleted && !includeDeleted) {
+		fail(w, r, notFound(key))
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, rec)
+}
+
+func (a *API) deleteData(w http.ResponseWriter, r *http.Request) {
+	key, err := checkedKey(r)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	ifVersion, err := queryVersion(r)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	rec, err := a.Store.Delete(key, ifVersion)
+	var vc *store.VersionConflict
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		fail(w, r, notFound(key))
+		return
+	case errors.As(err, &vc):
+		fail(w, r, conflict(key, vc))
+		return
+	case err != nil:
+		fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Key       string `json:"key"`
+		Version   int64  `json:"version"`
+		Deleted   bool   `json:"deleted"`
+		UpdatedAt string `json:"updated_at"`
+	}{rec.Key, rec.Version, true, rec.UpdatedAt})
+}
+
+// replicaRecord is a row sent by the coordinator, copied from the primary.
+func replicaRecord(key string, body httpx.Object) (store.Record, error) {
+	rec := store.Record{Key: key}
+	version, ok := body.Int("version", 1)
+	if !ok {
+		return rec, httpx.Invalid("version must be an integer >= 1")
+	}
+	rec.Version = version
+	if body.Has("deleted") {
+		deleted, ok := body.Bool("deleted")
+		if !ok {
+			return rec, httpx.Invalid("deleted must be true or false")
+		}
+		rec.Deleted = deleted
+	}
+	updatedAt, ok := body.String("updated_at")
+	if !ok || !contract.ValidTimestamp(updatedAt) {
+		return rec, httpx.Invalid("updated_at must be an RFC 3339 UTC timestamp with milliseconds")
+	}
+	rec.UpdatedAt = updatedAt
+	if rec.Deleted {
+		// Absent or "" is a tombstone's value; anything else, null included, is not.
+		if value, ok := body.String("value"); body.Has("value") && (!ok || value != "") {
+			return rec, httpx.Invalid("a tombstone's value must be empty")
+		}
+		return rec, nil
+	}
+	value, err := checkedValue(body)
+	rec.Value = value
+	return rec, err
+}
+
+func (a *API) putReplica(w http.ResponseWriter, r *http.Request) {
+	key, err := checkedKey(r)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	body, apiErr := httpx.ReadObject(r)
+	if apiErr != nil {
+		fail(w, r, apiErr)
+		return
+	}
+	rec, err := replicaRecord(key, body)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	applied, version, err := a.Store.ApplyReplica(rec)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Key     string `json:"key"`
+		Version int64  `json:"version"`
+		Applied bool   `json:"applied"`
+	}{key, version, applied})
+}
+
+func (a *API) scanData(w http.ResponseWriter, r *http.Request) {
+	prefix := r.URL.Query().Get("prefix")
+	if !r.URL.Query().Has("prefix") || !contract.ValidPrefix(prefix) {
+		fail(w, r, httpx.Invalid("prefix must be one of %s", strings.Join(contract.ScanPrefixes, ", ")))
+		return
+	}
+	records, err := a.Store.Scan(prefix)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"count": len(records), "records": records})
+}
+
+func (a *API) syncDigest(w http.ResponseWriter, r *http.Request) {
+	entries, err := a.Store.Digest()
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"node_id": a.Config.NodeID, "entries": entries})
+}
+
+func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
+	body, apiErr := httpx.ReadObject(r)
+	if apiErr != nil {
+		fail(w, r, apiErr)
+		return
+	}
+	sourceURL, ok := body.String("source_url")
+	if !ok || !(strings.HasPrefix(sourceURL, "http://") || strings.HasPrefix(sourceURL, "https://")) {
+		fail(w, r, httpx.Invalid("source_url must be an http(s) URL"))
+		return
+	}
+	final := false
+	if body.Has("final") {
+		if final, ok = body.Bool("final"); !ok {
+			fail(w, r, httpx.Invalid("final must be true or false"))
+			return
+		}
+	}
+	epoch, ok := body.Int("epoch", 0)
+	if !ok {
+		fail(w, r, httpx.Invalid("epoch must be an integer >= 0"))
+		return
+	}
+	sourceURL = strings.TrimRight(sourceURL, "/")
+	if sourceURL == a.Config.NodeURL {
+		fail(w, r, httpx.Invalid("a node cannot sync from itself"))
+		return
+	}
+	// Not cancelled when the caller hangs up: the pass carries on and the epoch
+	// fence decides whether its writes may land.
+	result, err := a.Syncer.Run(context.WithoutCancel(r.Context()), sourceURL, final, epoch)
+	var failed *SyncFailed
+	switch {
+	case errors.As(err, &failed):
+		fail(w, r, httpx.NewError(http.StatusBadGateway, "SYNC_FAILED", "%s", failed.Reason))
+	case errors.Is(err, ErrSuperseded):
+		fail(w, r, httpx.NewError(http.StatusConflict, "SYNC_SUPERSEDED", "%s", err.Error()))
+	case err != nil:
+		fail(w, r, fmt.Errorf("sync: %w", err))
+	default:
+		httpx.WriteJSON(w, http.StatusOK, result)
+	}
+}
+
+func (a *API) stats(w http.ResponseWriter, r *http.Request) {
+	st, err := a.Store.Stats()
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		NodeID string `json:"node_id"`
+		Shard  int    `json:"shard"`
+		store.Stats
+	}{a.Config.NodeID, a.Config.Shard, st})
+}
