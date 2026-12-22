@@ -182,7 +182,7 @@ func (m *SyncManager) attemptOnce(nodeID string) outcome {
 	if !m.pass(node.URL, primary.URL, true) {
 		return retry
 	}
-	m.registry.MarkInSync(nodeID)
+	m.registry.MarkInSync(nodeID, node.StoreID)
 	// Saved now rather than at the next write, so that this node may also lead
 	// after a restart. If it fails, the node is in sync all the same.
 	if err := m.registry.Persist(); err != nil {

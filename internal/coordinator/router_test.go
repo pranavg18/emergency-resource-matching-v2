@@ -24,13 +24,13 @@ func newTestPair(t *testing.T, a, b func(r *Registry) int) (*Router, *Registry) 
 			_, _ = io.WriteString(w, `{"version":1,"updated_at":"2026-01-01T00:00:00.000Z"}`)
 		}))
 		t.Cleanup(node.Close)
-		if _, err := r.Register(id, 1, node.URL, 0); err != nil {
+		if _, err := r.Register(Registration{NodeID: id, Shard: 1, URL: node.URL}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	start("s1-a", a)
 	start("s1-b", b)
-	if !r.MarkInSync("s1-b") {
+	if !r.MarkInSync("s1-b", "") {
 		t.Fatal("s1-b is not in sync")
 	}
 	return NewRouter(r, httpx.NewClient(), quiet()), r
@@ -44,7 +44,7 @@ func broken(*Registry) int { return http.StatusInternalServerError }
 // if s1-b has it.
 func TestAWriteIsAcknowledgedOnlyIfEveryInSyncNodeHasIt(t *testing.T) {
 	restarts := func(r *Registry) int {
-		_, _ = r.Register("s1-a", 1, r.Node("s1-a").URL, 0)
+		_, _ = r.Register(Registration{NodeID: "s1-a", Shard: 1, URL: r.Node("s1-a").URL})
 		return http.StatusOK
 	}
 	copies := 0
@@ -66,11 +66,11 @@ func TestAWriteIsNotAcknowledgedWhileTheInSyncSetCannotBeSaved(t *testing.T) {
 	rt, r := newTestPair(t, ok, broken)
 	full := false
 	var saved [][]string
-	r.Restore(nil, func(sets [][]string) error {
+	r.Restore(nil, func(state SavedState) error {
 		if full {
 			return errors.New("disk full")
 		}
-		saved = sets
+		saved = state.InSync
 		return nil
 	})
 	if err := r.Persist(); err != nil {

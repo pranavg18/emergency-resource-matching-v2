@@ -80,10 +80,10 @@ func restore(registry *coordinator.Registry, dataDir string) error {
 		return err
 	}
 	state := coordinator.StateFile{Path: filepath.Join(dataDir, coordinator.StateFileName)}
-	sets, err := state.Load(contract.ShardCount)
+	saved, err := state.Load(contract.ShardCount)
 	if err != nil {
 		return err
 	}
-	registry.Restore(sets, state.Save)
+	registry.Restore(saved, state.Save)
 	return registry.Persist()
 }
