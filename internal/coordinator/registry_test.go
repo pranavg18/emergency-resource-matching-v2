@@ -1,8 +1,10 @@
 package coordinator
 
 import (
+	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -101,4 +103,91 @@ func TestMarkDownIfStaleSparesANodeThatJustHeartbeat(t *testing.T) {
 	if r.MarkDownIfStale("s0-a", 6*time.Second) {
 		t.Fatal("marked a node DOWN right after its heartbeat")
 	}
+}
+
+// restarted is a registry as a new coordinator process builds it: no nodes
+// yet, and shard 1's in-sync set read from disk.
+func restarted(inSync ...string) *Registry {
+	r := newTestRegistry(nil)
+	r.Restore([][]string{{}, inSync, {}}, func([][]string) error { return nil })
+	return r
+}
+
+func TestAfterARestartAnOutdatedNodeWaitsForAnInSyncOne(t *testing.T) {
+	r := restarted("s1-a") // s1-b missed acknowledged writes before the restart
+	if b := mustRegister(t, r, "s1-b", 1); b.State != Syncing || b.Role != RoleReplica {
+		t.Fatalf("outdated node = %s %s, want SYNCING replica", b.State, b.Role)
+	}
+	if p, readable := r.Primary(1), r.Readable(1); p != nil || len(readable) != 0 {
+		t.Fatalf("primary = %+v, readable = %+v; want none", p, readable)
+	}
+	if b, _ := r.Heartbeat("s1-b"); b.State != Syncing {
+		t.Fatalf("outdated node after a heartbeat = %s", b.State)
+	}
+	r.MarkDown("s1-b", "test")
+	if b, _ := r.Heartbeat("s1-b"); b.State != Syncing {
+		t.Fatalf("outdated node back from DOWN = %s", b.State)
+	}
+	if a := mustRegister(t, r, "s1-a", 1); a.State != Up || a.Role != RolePrimary {
+		t.Fatalf("in-sync node = %s %s, want UP primary", a.State, a.Role)
+	}
+}
+
+func TestAfterARestartAnyInSyncNodeMayLead(t *testing.T) {
+	r := restarted("s1-a", "s1-b")
+	if b := mustRegister(t, r, "s1-b", 1); b.State != Up || b.Role != RolePrimary {
+		t.Fatalf("first member back = %s %s, want UP primary", b.State, b.Role)
+	}
+	// s1-b may take writes before s1-a returns, so s1-a must sync.
+	if view := r.Snapshot()[1]; len(view.InSync) != 1 || view.InSync[0] != "s1-b" {
+		t.Fatalf("in sync = %v, want [s1-b]", view.InSync)
+	}
+	if a := mustRegister(t, r, "s1-a", 1); a.State != Syncing || a.Role != RoleReplica {
+		t.Fatalf("second member back = %s %s, want SYNCING replica", a.State, a.Role)
+	}
+}
+
+func TestPersistSavesEveryChangeOnceAndRetriesAFailedSave(t *testing.T) {
+	r := newTestRegistry(nil)
+	var got [][]string
+	saves, broken := 0, false
+	r.Restore(nil, func(sets [][]string) error {
+		if broken {
+			return errors.New("disk full")
+		}
+		saves++
+		got = sets
+		return nil
+	})
+	check := func(step string, wantSaves int, want ...string) {
+		t.Helper()
+		for i := 0; i < 2; i++ { // the second call has nothing to do
+			if err := r.Persist(); err != nil {
+				t.Fatalf("%s: %v", step, err)
+			}
+		}
+		if saves != wantSaves || strings.Join(got[1], " ") != strings.Join(want, " ") {
+			t.Fatalf("%s: %d saves, shard 1 = %v; want %d, %v", step, saves, got[1], wantSaves, want)
+		}
+	}
+	check("start", 1)
+	mustRegister(t, r, "s1-a", 1)
+	check("first node", 2, "s1-a")
+	mustRegister(t, r, "s1-b", 1)
+	check("a SYNCING node is not in the set", 2, "s1-a")
+	r.MarkInSync("s1-b")
+	check("synced", 3, "s1-a", "s1-b")
+	r.MarkDown("s1-a", "test")
+	broken = true
+	if r.Persist() == nil {
+		t.Fatal("a failed save was reported as done")
+	}
+	broken = false
+	check("retried", 4, "s1-b")
+	if _, err := r.Heartbeat("s1-a"); err != nil {
+		t.Fatal(err)
+	}
+	r.MarkInSync("s1-a")
+	mustRegister(t, r, "s1-a", 1) // it restarted before anyone noticed: it must sync again
+	check("restarted while UP", 5, "s1-b")
 }

@@ -79,18 +79,22 @@ type StaleNode struct {
 	Shard  int
 }
 
-// Registry holds membership in memory. After a coordinator restart it is
-// rebuilt from registrations: a node whose heartbeat gets 404 registers
-// again.
+// Registry holds membership in memory. After a coordinator restart the nodes
+// register again (their heartbeats get 404), and the in-sync sets come from
+// disk: see Restore and Persist.
 //
+// A shard's in-sync set is the nodes that hold every acknowledged write.
 // Admission rule, applied when a node registers and when a node marked DOWN
 // heartbeats again:
 //
-//   - If no other node of the shard is in sync, this node holds every
-//     acknowledged write (or the shard is empty): it becomes primary, UP.
+//   - A shard with no in-sync set yet: the node becomes primary, UP.
+//   - A member of the set, while no other member is UP: it holds every
+//     acknowledged write, so it becomes primary, UP. It is now the only
+//     member, since the others miss whatever it accepts from here on.
 //   - Otherwise another node has writes this one may lack. It becomes a
 //     SYNCING replica, leaves the in-sync set, and a sync is requested. If it
-//     was the primary, an in-sync UP node takes over.
+//     was the primary, an in-sync UP node takes over. If no member is UP, the
+//     shard waits (503) for one rather than lose writes.
 type Registry struct {
 	mu          sync.Mutex
 	shards      []*shardInfo
@@ -98,6 +102,11 @@ type Registry struct {
 	onNeedsSync func(nodeID string) // called without the lock held
 	logger      *slog.Logger
 	now         func() time.Time
+
+	save    func(sets [][]string) error // nil in tests that need no restart
+	saveMu  sync.Mutex                  // held across a save; taken before mu
+	changes int64                       // counts changes to any in-sync set
+	saved   int64                       // the value of changes the last save covered
 }
 
 // NewRegistry returns an empty registry for shardCount shards.
@@ -110,6 +119,55 @@ func NewRegistry(shardCount int, onNeedsSync func(string), logger *slog.Logger) 
 		r.onNeedsSync = func(string) {}
 	}
 	return r
+}
+
+// Restore starts from the in-sync sets an earlier process saved (nil if
+// none), and from then on Persist writes them with save. Call it before the
+// registry is used.
+func (r *Registry) Restore(sets [][]string, save func(sets [][]string) error) {
+	for shard, ids := range sets {
+		for _, id := range ids {
+			r.shards[shard].inSync[id] = true
+		}
+	}
+	r.save = save
+	r.changes++ // so the first Persist writes, and shows whether it can
+}
+
+// Persist returns once the in-sync sets on disk are as current as those in
+// memory; it writes only if they changed.
+//
+// The router calls it before acknowledging a write. A node that missed the
+// write has left the set in memory by then, so the set on disk never holds a
+// node that lacks an acknowledged write, and any member may lead after a
+// restart. A set on disk that is too small is safe: the missing node syncs.
+func (r *Registry) Persist() error {
+	r.mu.Lock()
+	current := r.save == nil || r.saved == r.changes
+	r.mu.Unlock()
+	if current {
+		return nil
+	}
+	r.saveMu.Lock()
+	defer r.saveMu.Unlock()
+	r.mu.Lock()
+	if r.saved == r.changes { // another caller saved it while we waited
+		r.mu.Unlock()
+		return nil
+	}
+	changes := r.changes
+	sets := make([][]string, len(r.shards))
+	for i, info := range r.shards {
+		sets[i] = sortedKeys(info.inSync)
+	}
+	r.mu.Unlock()
+	if err := r.save(sets); err != nil {
+		return fmt.Errorf("saving the in-sync sets: %w", err)
+	}
+	r.mu.Lock()
+	r.saved = changes
+	r.mu.Unlock()
+	return nil
 }
 
 // ShardCount is the number of shards.
@@ -133,11 +191,18 @@ func (r *Registry) Register(nodeID string, shard int, url string, maxVersion int
 	node.MaxVersion = maxVersion
 	node.LastHeartbeat = r.now()
 	r.shardOf[nodeID] = shard
+	unproven := len(info.inSync) == 0 && maxVersion > 0
 	needsSync := r.admitLocked(info, node)
-	result := *node
+	result, primary, members := *node, info.primary, sortedKeys(info.inSync)
 	r.mu.Unlock()
 
 	r.logger.Info(fmt.Sprintf("node %s registered for shard %d: %s %s", nodeID, shard, result.State, result.Role))
+	if unproven {
+		r.logger.Warn(fmt.Sprintf("shard %d has no saved in-sync set: trusting the data on %s, the first node to register", shard, nodeID))
+	}
+	if primary == "" {
+		r.logger.Warn(fmt.Sprintf("shard %d is unavailable until one of %v returns: %s may lack acknowledged writes", shard, members, nodeID))
+	}
 	if needsSync {
 		r.onNeedsSync(nodeID)
 	}
@@ -210,7 +275,7 @@ func (r *Registry) Readable(shard int) []NodeInfo {
 	sort.SliceStable(ids, func(i, j int) bool { return ids[i] == info.primary && ids[j] != info.primary })
 	var out []NodeInfo
 	for _, id := range ids {
-		if node := info.nodes[id]; node.State == Up {
+		if node := info.nodes[id]; node != nil && node.State == Up {
 			out = append(out, *node)
 		}
 	}
@@ -262,6 +327,7 @@ func (r *Registry) MarkInSync(nodeID string) bool {
 	}
 	node.State, node.Role = Up, RoleReplica
 	info.inSync[nodeID] = true
+	r.changes++
 	r.mu.Unlock()
 	r.logger.Info(fmt.Sprintf("node %s is in sync and UP as a replica of shard %d", nodeID, shard))
 	return true
@@ -296,6 +362,7 @@ func (r *Registry) markDownLocked(nodeID string) (changed bool, shard int, prima
 	node.State = Down
 	if info.inSync[nodeID] && len(info.inSync) > 1 {
 		delete(info.inSync, nodeID)
+		r.changes++
 	}
 	if info.primary == nodeID {
 		if successor := r.pickPrimaryLocked(info); successor != "" {
@@ -367,14 +434,15 @@ func (r *Registry) Snapshot() []ShardView {
 // admitLocked applies the admission rule and reports whether the node needs a
 // sync. Needs r.mu held.
 func (r *Registry) admitLocked(info *shardInfo, node *NodeInfo) bool {
-	othersInSync := false
+	otherUp := false
 	for id := range info.inSync {
-		if id != node.NodeID {
-			othersInSync = true
+		if other := info.nodes[id]; id != node.NodeID && other != nil && other.State == Up {
+			otherUp = true
 		}
 	}
-	if !othersInSync {
+	if len(info.inSync) == 0 || info.inSync[node.NodeID] && !otherUp {
 		info.inSync = map[string]bool{node.NodeID: true}
+		r.changes++
 		info.primary = node.NodeID
 		node.State, node.Role = Up, RolePrimary
 		for id, other := range info.nodes {
@@ -384,7 +452,10 @@ func (r *Registry) admitLocked(info *shardInfo, node *NodeInfo) bool {
 		}
 		return false
 	}
-	delete(info.inSync, node.NodeID)
+	if info.inSync[node.NodeID] {
+		delete(info.inSync, node.NodeID)
+		r.changes++
+	}
 	node.State, node.Role = Syncing, RoleReplica
 	if info.primary == "" || info.primary == node.NodeID {
 		info.primary = r.pickPrimaryLocked(info)
@@ -392,10 +463,11 @@ func (r *Registry) admitLocked(info *shardInfo, node *NodeInfo) bool {
 	return true
 }
 
-// pickPrimaryLocked promotes the first UP node of the in-sync set, by id.
+// pickPrimaryLocked promotes the first UP node of the in-sync set, by id. A
+// member restored from disk has no NodeInfo until it registers.
 func (r *Registry) pickPrimaryLocked(info *shardInfo) string {
 	for _, id := range sortedKeys(info.inSync) {
-		if candidate := info.nodes[id]; candidate.State == Up {
+		if candidate := info.nodes[id]; candidate != nil && candidate.State == Up {
 			candidate.Role = RolePrimary
 			return id
 		}
