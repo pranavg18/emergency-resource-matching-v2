@@ -17,6 +17,7 @@ import signal
 import socket
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -28,10 +29,25 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 START_TIMEOUT_S = 20.0
 
 
+_ports_given: set[int] = set()
+_ports_lock = threading.Lock()
+
+
 def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    """A port nothing listens on, and never the same one twice in a test session.
+
+    A port is free again until its server binds it, and Linux soon hands it out
+    again. So two nodes starting in parallel could be given the same one, as
+    could a node starting while another is down and due back on its old port.
+    """
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with _ports_lock:
+            if port not in _ports_given:
+                _ports_given.add(port)
+                return port
 
 
 def _port_in_use(port: int) -> bool:
