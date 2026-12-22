@@ -182,24 +182,28 @@ func TestPersistSavesEveryChangeOnceAndRetriesAFailedSave(t *testing.T) {
 	}
 	check("start", 1)
 	mustRegister(t, r, "s1-a", 1)
-	check("first node", 2, "s1-a")
+	check("an empty first node is only provisional", 2)
+	if err := r.Acknowledge(1, map[string]bool{"s1-a": true}); err != nil {
+		t.Fatal(err)
+	}
+	check("first acknowledged write", 3, "s1-a")
 	mustRegister(t, r, "s1-b", 1)
-	check("a SYNCING node is not in the set", 2, "s1-a")
+	check("a SYNCING node is not in the set", 3, "s1-a")
 	r.MarkInSync("s1-b", "store-of-s1-b")
-	check("synced", 3, "s1-a", "s1-b")
+	check("synced", 4, "s1-a", "s1-b")
 	r.MarkDown("s1-a", "test")
 	broken = true
 	if r.Persist() == nil {
 		t.Fatal("a failed save was reported as done")
 	}
 	broken = false
-	check("retried", 4, "s1-b")
+	check("retried", 5, "s1-b")
 	if _, err := r.Heartbeat("s1-a"); err != nil {
 		t.Fatal(err)
 	}
 	r.MarkInSync("s1-a", "store-of-s1-a")
 	mustRegister(t, r, "s1-a", 1) // it restarted before anyone noticed: it must sync again
-	check("restarted while UP", 5, "s1-b")
+	check("restarted while UP", 6, "s1-b")
 }
 
 func TestAfterARestartANodeThatLostItsDiskDoesNotLead(t *testing.T) {
@@ -256,5 +260,29 @@ func TestStoreIDsAreLearnedAfterAnUpgrade(t *testing.T) {
 	}
 	if want := map[string]string{"s1-a": "store-of-s1-a", "s1-b": "store-of-s1-b"}; !reflect.DeepEqual(saved.Stores, want) {
 		t.Fatalf("saved stores = %v, want %v", saved.Stores, want)
+	}
+}
+
+func TestWithNoSavedSetAnEmptyNodeGivesWayToOneThatHasData(t *testing.T) {
+	withData := Registration{NodeID: "s1-b", Shard: 1, URL: "http://s1-b", StoreID: "b", MaxVersion: 3}
+	r := newTestRegistry(nil)
+	mustRegister(t, r, "s1-a", 1) // empty, and first
+	if b, _ := r.Register(withData); b.State != Up || b.Role != RolePrimary {
+		t.Fatalf("node with data = %s %s, want UP primary", b.State, b.Role)
+	}
+	if a := r.Node("s1-a"); a.State != Syncing || a.Role != RoleReplica {
+		t.Fatalf("empty node = %s %s, want SYNCING replica", a.State, a.Role)
+	}
+	if view := r.Snapshot()[1]; view.Primary != "s1-b" || len(view.InSync) != 1 || view.InSync[0] != "s1-b" {
+		t.Fatalf("shard = %+v, want s1-b alone", view)
+	}
+
+	r = newTestRegistry(nil)
+	mustRegister(t, r, "s1-a", 1)
+	if err := r.Acknowledge(1, map[string]bool{"s1-a": true}); err != nil { // now s1-a has data to protect
+		t.Fatal(err)
+	}
+	if b, _ := r.Register(withData); b.State != Syncing {
+		t.Fatalf("node with data after an acknowledged write = %s, want SYNCING", b.State)
 	}
 }

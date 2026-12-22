@@ -87,3 +87,21 @@ def test_losing_the_only_up_to_date_copy_stops_the_shard_and_keeps_the_older_one
     assert ADVICE in pair.coordinator.logs()
     assert get(pair, FIRST) == put(pair, FIRST) == 503
     assert on_node(pair.nodes["s1-b"]) == {FIRST}
+
+
+@pytest.mark.parametrize("first,second", [("s1-a", "s1-b"), ("s1-b", "s1-a")])
+def test_after_a_reset_the_node_that_has_data_leads(pair, first, second):
+    """The way out of the test above, whichever node registers first."""
+    lose_the_only_up_to_date_copy(pair)
+    pair.coordinator.stop()
+    shutil.rmtree(pair.coordinator.env["DATA_DIR"])
+
+    pair.coordinator.start()
+    pair.nodes[first].start()
+    assert wait_until(lambda: pair.node_view(first) is not None, timeout=10)
+    pair.nodes[second].start()
+    assert wait_until(lambda: both_in_sync(pair), timeout=15), pair.coordinator.logs()
+    assert shard(pair)["primary"] == "s1-b"
+    assert (get(pair, FIRST), get(pair, SECOND)) == (200, 404)  # the older copy, on both nodes
+    assert on_node(pair.nodes["s1-a"]) == on_node(pair.nodes["s1-b"]) == {FIRST}
+    assert put(pair, SECOND) == 200
