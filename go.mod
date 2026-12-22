@@ -1,6 +1,6 @@
 module github.com/pranavg18/emergency-resource-matching-v2
 
-go 1.27.5
+go 1.27
 
 require modernc.org/sqlite v1.64.0
 
