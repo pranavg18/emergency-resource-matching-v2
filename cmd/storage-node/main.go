@@ -61,15 +61,13 @@ func run(listen string) error {
 		Syncer: &node.Syncer{Store: st, Fence: node.NewFence(), Client: client},
 	}
 	heartbeat := &node.Heartbeat{
-		Config: cfg,
-		Client: client,
-		Logger: logger,
-		MaxVersion: func() int64 {
+		Config:  cfg,
+		Client:  client,
+		Logger:  logger,
+		StoreID: st.ID(),
+		MaxVersion: func() (int64, error) {
 			stats, err := st.Stats()
-			if err != nil {
-				return 0
-			}
-			return stats.MaxVersion
+			return stats.MaxVersion, err
 		},
 	}
 	go heartbeat.Run(ctx)
