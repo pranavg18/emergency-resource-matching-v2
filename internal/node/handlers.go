@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -337,9 +336,9 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, httpx.Invalid("a node cannot sync from itself"))
 		return
 	}
-	// Not cancelled when the caller hangs up: the pass carries on and the epoch
+	// The pass carries on if the caller hangs up (see httpx.Wrap); the epoch
 	// fence decides whether its writes may land.
-	result, err := a.Syncer.Run(context.WithoutCancel(r.Context()), sourceURL, final, epoch)
+	result, err := a.Syncer.Run(r.Context(), sourceURL, final, epoch)
 	var failed *SyncFailed
 	switch {
 	case errors.As(err, &failed):

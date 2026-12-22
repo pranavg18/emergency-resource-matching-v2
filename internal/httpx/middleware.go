@@ -71,6 +71,11 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 // Wrap adds what every route needs: the request id (taken from the header or
 // generated, and echoed on the response), a log line per request (DEBUG for
 // the paths in quiet, INFO otherwise), and a JSON 500 for a panic.
+//
+// A handler runs to the end even if its caller hangs up: net/http would cancel
+// the request's context, and with it every call made on the request's behalf.
+// The coordinator would then take healthy nodes for failed ones, and could
+// leave a write on the primary only. Those calls have their own timeouts.
 func Wrap(h http.Handler, base *slog.Logger, quiet map[string]bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get(RequestIDHeader)
@@ -78,7 +83,7 @@ func Wrap(h http.Handler, base *slog.Logger, quiet map[string]bool) http.Handler
 			id = NewRequestID()
 		}
 		w.Header().Set(RequestIDHeader, id)
-		ctx := WithRequestID(r.Context(), base, id)
+		ctx := WithRequestID(context.WithoutCancel(r.Context()), base, id)
 		r = r.WithContext(ctx)
 		rec := &statusRecorder{ResponseWriter: w}
 		defer func() {
