@@ -86,7 +86,7 @@ func (rt *Router) Put(ctx context.Context, key, value string, ifVersion *int64) 
 	lock := rt.ShardLock(shard)
 	lock.Lock()
 	defer lock.Unlock()
-	reply, err := rt.onPrimaryLocked(ctx, shard, http.MethodPut, "/internal/data/"+key, nil, body)
+	reply, writer, err := rt.onPrimaryLocked(ctx, shard, http.MethodPut, "/internal/data/"+key, nil, body)
 	if err != nil {
 		return WriteResult{}, err
 	}
@@ -94,7 +94,9 @@ func (rt *Router) Put(ctx context.Context, key, value string, ifVersion *int64) 
 	if err != nil {
 		return WriteResult{}, err
 	}
-	rt.replicateLocked(ctx, shard, key, replicaRow{Value: value, Version: version, UpdatedAt: updatedAt})
+	if err := rt.replicateLocked(ctx, shard, writer, key, replicaRow{Value: value, Version: version, UpdatedAt: updatedAt}); err != nil {
+		return WriteResult{}, err
+	}
 	return WriteResult{Key: key, Version: version, UpdatedAt: updatedAt}, nil
 }
 
@@ -108,7 +110,7 @@ func (rt *Router) Delete(ctx context.Context, key string, ifVersion *int64) (Del
 	lock := rt.ShardLock(shard)
 	lock.Lock()
 	defer lock.Unlock()
-	reply, err := rt.onPrimaryLocked(ctx, shard, http.MethodDelete, "/internal/data/"+key, query, nil)
+	reply, writer, err := rt.onPrimaryLocked(ctx, shard, http.MethodDelete, "/internal/data/"+key, query, nil)
 	if err != nil {
 		return DeleteResult{}, err
 	}
@@ -116,12 +118,14 @@ func (rt *Router) Delete(ctx context.Context, key string, ifVersion *int64) (Del
 	if err != nil {
 		return DeleteResult{}, err
 	}
-	rt.replicateLocked(ctx, shard, key, replicaRow{Version: version, Deleted: true, UpdatedAt: updatedAt})
+	if err := rt.replicateLocked(ctx, shard, writer, key, replicaRow{Version: version, Deleted: true, UpdatedAt: updatedAt}); err != nil {
+		return DeleteResult{}, err
+	}
 	return DeleteResult{Key: key, Version: version, Deleted: true, UpdatedAt: updatedAt}, nil
 }
 
-// onPrimaryLocked runs a write on the shard's primary. The caller holds the
-// shard lock.
+// onPrimaryLocked runs a write on the shard's primary, and also returns the id
+// of the node that took it. The caller holds the shard lock.
 //
 // If the primary does not answer, it is marked DOWN, which promotes an
 // in-sync replica when there is one, and the write is retried once on that
@@ -135,50 +139,68 @@ func (rt *Router) Delete(ctx context.Context, key string, ifVersion *int64) (Del
 // promotion happens inside Registry.MarkDown under the registry's own mutex,
 // so the shard lock is never taken twice.
 func (rt *Router) onPrimaryLocked(ctx context.Context, shard int, method, path string, query url.Values,
-	body any) (nodeReply, error) {
+	body any) (reply nodeReply, writer string, err error) {
 	primary := rt.registry.Primary(shard)
 	if primary == nil {
-		return nodeReply{}, unavailable(shard, "no primary is up")
+		return nodeReply{}, "", unavailable(shard, "no primary is up")
 	}
-	reply, err := callNode(ctx, rt.client, method, primary.URL, path, query, body, NodeCallTimeout)
+	reply, err = callNode(ctx, rt.client, method, primary.URL, path, query, body, NodeCallTimeout)
+	writer = primary.NodeID
 	var down *Unreachable
 	if errors.As(err, &down) {
 		rt.registry.MarkDown(primary.NodeID, "primary call failed: "+down.Reason)
 		successor := rt.registry.Primary(shard)
 		if successor == nil || successor.NodeID == primary.NodeID {
-			return nodeReply{}, unavailable(shard, fmt.Sprintf("primary %s did not answer", primary.NodeID))
+			return nodeReply{}, "", unavailable(shard, fmt.Sprintf("primary %s did not answer", primary.NodeID))
 		}
 		httpx.Logger(ctx).Warn(fmt.Sprintf("primary %s failed mid-write; retrying on %s", primary.NodeID, successor.NodeID))
+		writer = successor.NodeID
 		reply, err = callNode(ctx, rt.client, method, successor.URL, path, query, body, NodeCallTimeout)
 		if errors.As(err, &down) {
 			rt.registry.MarkDown(successor.NodeID, "primary call failed: "+down.Reason)
-			return nodeReply{}, unavailable(shard, "primary and its successor did not answer")
+			return nodeReply{}, "", unavailable(shard, "primary and its successor did not answer")
 		}
 	}
 	if err != nil {
-		return nodeReply{}, err
+		return nodeReply{}, "", err
 	}
 	if reply.Status != http.StatusOK {
-		return nodeReply{}, relay(reply)
+		return nodeReply{}, "", relay(reply)
 	}
-	return reply, nil
+	return reply, writer, nil
 }
 
-// replicateLocked copies the primary's row to every other live node. The
-// caller holds the shard lock, so two writes to one key reach a replica in
-// the order they reached the primary, and an acknowledged write is on every
-// replica that is up. A replica that fails goes DOWN at once and must sync
-// before it can serve reads again; the write stands on the primary.
-func (rt *Router) replicateLocked(ctx context.Context, shard int, key string, row replicaRow) {
-	for _, replica := range rt.registry.Replicas(shard) {
+// replicateLocked copies the row writer took to every other live node, and
+// returns nil if the write may be acknowledged. The caller holds the shard
+// lock, so two writes to one key reach a replica in the order they reached the
+// primary. A replica that fails goes DOWN at once and must sync before it can
+// serve reads again; the write stands without it.
+//
+// A node may restart and register again while the write runs, which can change
+// the primary and the in-sync set. So the last steps check what acknowledging
+// a write promises: every in-sync node has it, and the set on disk names no
+// node that lacks it, so it also survives a coordinator restart.
+func (rt *Router) replicateLocked(ctx context.Context, shard int, writer, key string, row replicaRow) error {
+	holders := map[string]bool{writer: true}
+	for _, replica := range rt.registry.Others(shard, writer) {
 		reply, err := callNode(ctx, rt.client, http.MethodPut, replica.URL, "/internal/replica/"+key, nil, row, NodeCallTimeout)
 		if err == nil && reply.Status != http.StatusOK {
 			err = fmt.Errorf("replica write answered %d: %.200s", reply.Status, reply.Raw)
 		}
 		if err != nil {
 			rt.registry.MarkDown(replica.NodeID, "replica write failed: "+err.Error())
+			continue
 		}
+		holders[replica.NodeID] = true
 	}
+	if !rt.registry.InSyncWithin(shard, holders) {
+		return unavailable(shard, "its nodes changed during the write")
+	}
+	if err := rt.registry.Persist(); err != nil {
+		httpx.Logger(ctx).Error("write not acknowledged", "exc", err.Error())
+		return unavailable(shard, "cannot save which nodes hold every write")
+	}
+	return nil
 }
 
 // readFailed marks a node DOWN after a failed read. It takes the shard lock,

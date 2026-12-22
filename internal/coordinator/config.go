@@ -10,6 +10,7 @@ import (
 type Config struct {
 	HeartbeatIntervalMS int64
 	HeartbeatTimeoutMS  int64
+	DataDir             string // holds the in-sync sets across restarts
 	LogLevel            string
 }
 
@@ -28,8 +29,9 @@ func positiveInt(getenv func(string) string, name string, def int64) (int64, err
 	return v, nil
 }
 
-// ConfigFromEnv reads the coordinator's settings, with the Python
-// coordinator's defaults and checks.
+// ConfigFromEnv reads the coordinator's settings. DATA_DIR has no default: a
+// coordinator that cannot remember its in-sync sets may lose writes when it
+// restarts.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	var cfg Config
 	var err error
@@ -42,6 +44,9 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	if cfg.HeartbeatTimeoutMS <= cfg.HeartbeatIntervalMS {
 		return cfg, fmt.Errorf("HEARTBEAT_TIMEOUT_MS (%d) must be larger than HEARTBEAT_INTERVAL_MS (%d)",
 			cfg.HeartbeatTimeoutMS, cfg.HeartbeatIntervalMS)
+	}
+	if cfg.DataDir = strings.TrimSpace(getenv("DATA_DIR")); cfg.DataDir == "" {
+		return cfg, fmt.Errorf("DATA_DIR is required but not set")
 	}
 	cfg.LogLevel = strings.ToUpper(strings.TrimSpace(getenv("LOG_LEVEL")))
 	if cfg.LogLevel == "" {

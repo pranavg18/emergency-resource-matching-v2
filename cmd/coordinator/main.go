@@ -2,7 +2,7 @@
 // key, tracks storage nodes through registration and heartbeats, fails over
 // to in-sync replicas and drives recovery sync.
 //
-// Settings come from the environment (HEARTBEAT_INTERVAL_MS,
+// Settings come from the environment (DATA_DIR, HEARTBEAT_INTERVAL_MS,
 // HEARTBEAT_TIMEOUT_MS, LOG_LEVEL). `coordinator healthcheck` checks a running
 // coordinator's /healthz, for container health checks in images without curl.
 package main
@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -51,6 +52,9 @@ func run(listen string) error {
 	// manager is created just below because it needs the router's shard locks.
 	var syncer *coordinator.SyncManager
 	registry := coordinator.NewRegistry(contract.ShardCount, func(id string) { syncer.Request(id) }, logger)
+	if err := restore(registry, cfg.DataDir); err != nil {
+		return err
+	}
 	router := coordinator.NewRouter(registry, client, logger)
 	syncer = coordinator.NewSyncManager(registry, router, client, logger)
 	detector := &coordinator.FailureDetector{
@@ -66,4 +70,20 @@ func run(listen string) error {
 	api := &coordinator.API{Config: cfg, Registry: registry, Router: router, Client: client}
 	logger.Info("coordinator started")
 	return httpx.Serve(ctx, listen, httpx.Wrap(api.Routes(), logger, coordinator.QuietPaths), logger)
+}
+
+// restore gives the registry the in-sync sets the last process saved in
+// dataDir, and saves them back to find out now, not at the first write,
+// whether that works.
+func restore(registry *coordinator.Registry, dataDir string) error {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return err
+	}
+	state := coordinator.StateFile{Path: filepath.Join(dataDir, coordinator.StateFileName)}
+	sets, err := state.Load(contract.ShardCount)
+	if err != nil {
+		return err
+	}
+	registry.Restore(sets, state.Save)
+	return registry.Persist()
 }

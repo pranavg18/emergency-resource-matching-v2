@@ -46,3 +46,11 @@ def test_there_is_exactly_one_coordinator(deployments):
     doc = deployments["coordinator"]
     assert re.search(r"^  replicas: 1$", doc, re.M)
     assert "type: Recreate" in doc
+
+
+def test_the_coordinator_keeps_its_state_on_a_volume(deployments):
+    """Its in-sync sets must survive the pod, or a restart could lose writes."""
+    doc = deployments["coordinator"]
+    data_dir = re.search(r"name: DATA_DIR\s+value: (\S+)", doc).group(1)
+    assert re.search(rf"volumeMounts:\s+- mountPath: {data_dir}\s+name: data", doc), doc
+    assert "claimName: coordinator-data" in doc

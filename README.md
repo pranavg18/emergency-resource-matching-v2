@@ -18,6 +18,13 @@ compare-and-set. Request attempt numbers fence stale workers; duplicate delivery
 and release are safe. A sweeper republishes requests after broker outages and
 repairs abandoned claims. Storage errors retry without consuming search attempts.
 
+The coordinator saves which nodes of each shard hold every acknowledged write, so
+a restart never promotes a node that missed some: the shard answers 503 until an
+up-to-date node is back. If that node is gone for good, stop the coordinator,
+delete its volume and start it again. Each shard then trusts the first node to
+register, so do this only while every other shard has both nodes up to date
+(`in_sync` in `/cluster`). Writes that only the lost node had are gone.
+
 ## Run
 
 Requires Python 3.12 and Docker with Linux containers. Local endpoints are
@@ -126,8 +133,8 @@ from `storage-config`; application settings come from `application-config`.
 `COORDINATOR_URL` is `http://coordinator:8000`.
 
 All microservices listen on port 8000. Ingress forwards `/requests`, `/resources`
-and `/match` without rewriting their paths. RabbitMQ and each storage node have
-their own persistent volume. Readiness checks the coordinator and does not depend
+and `/match` without rewriting their paths. RabbitMQ, the coordinator and each
+storage node have their own persistent volume. Readiness checks the coordinator and does not depend
 on RabbitMQ, so an outage can still return a stored request with `queued: false`.
 
 Open these forwards in **two separate terminals**; the API forward goes through

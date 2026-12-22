@@ -265,7 +265,9 @@ def start_coordinator(tmp_path, servers):
     def _start(
         heartbeat_interval_ms: int = 200, heartbeat_timeout_ms: int = 1000, port: Optional[int] = None
     ) -> Server:
+        port = port or free_port()
         env = {
+            "DATA_DIR": str(tmp_path / f"coordinator-{port}"),
             "HEARTBEAT_INTERVAL_MS": str(heartbeat_interval_ms),
             "HEARTBEAT_TIMEOUT_MS": str(heartbeat_timeout_ms),
             "LOG_LEVEL": "DEBUG",
