@@ -248,21 +248,34 @@ func (r *Registry) Primary(shard int) *NodeInfo {
 	return nil
 }
 
-// Replicas are the nodes besides the primary that must receive every write:
-// UP replicas, and SYNCING ones too, since a node catching up must not miss
-// writes that arrive during its sync. DOWN nodes are skipped.
-func (r *Registry) Replicas(shard int) []NodeInfo {
+// Others are the shard's nodes that must receive a write nodeID has taken: UP
+// ones, and SYNCING ones too, since a node catching up must not miss writes
+// that arrive during its sync. DOWN nodes are skipped.
+func (r *Registry) Others(shard int, nodeID string) []NodeInfo {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	info := r.shards[shard]
 	var out []NodeInfo
 	for _, id := range sortedNodeIDs(info) {
 		node := info.nodes[id]
-		if id != info.primary && (node.State == Up || node.State == Syncing) {
+		if id != nodeID && (node.State == Up || node.State == Syncing) {
 			out = append(out, *node)
 		}
 	}
 	return out
+}
+
+// InSyncWithin reports whether every member of the shard's in-sync set is in
+// nodeIDs.
+func (r *Registry) InSyncWithin(shard int, nodeIDs map[string]bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id := range r.shards[shard].inSync {
+		if !nodeIDs[id] {
+			return false
+		}
+	}
+	return true
 }
 
 // Readable are the nodes allowed to serve reads, best first: the UP primary,
