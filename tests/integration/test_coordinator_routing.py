@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import requests
 
+from tests.integration.conftest import send_exactly
+
 # Worked examples from the contract (§4.1): key -> owning shard.
 SHARD_EXAMPLES = {
     "request:11111111-1111-4111-8111-111111111111": 1,
@@ -214,6 +216,19 @@ def test_bad_delete_versions_and_keys_are_rejected_before_routing(start_coordina
     assert delete(coordinator.url, KEY, if_version=if_version).status_code == 400
     assert get(coordinator.url, KEY + "%0A").status_code == 400
     assert delete(coordinator.url, KEY + "%0A").status_code == 400
+
+
+def test_malformed_query_parameters_are_not_ignored(cluster):
+    """Ignoring one would delete unconditionally, or scan without the filter."""
+    put(cluster.url, KEY, '{"type":"water"}')
+    for query in ("if_version=%zz", "if_version=1%", "if_version=1;x=2"):
+        status, body = send_exactly(cluster.coordinator, "DELETE", f"/data/{KEY}?{query}")
+        assert (status, body["error"]["code"]) == (400, "INVALID_REQUEST"), query
+    assert get(cluster.url, KEY).json()["version"] == 1  # still there
+
+    for type_filter, count in (("water", 1), ("water;x", 0), ("%zz", 0)):  # no record has the last two types
+        status, body = send_exactly(cluster.coordinator, "GET", f"/data?prefix=request:&type={type_filter}")
+        assert (status, body["count"]) == (200, count), type_filter
 
 
 def test_request_id_reaches_the_nodes_on_writes_reads_and_scans(cluster):

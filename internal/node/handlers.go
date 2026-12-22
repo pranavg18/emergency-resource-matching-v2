@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -84,7 +83,7 @@ func bodyVersion(body httpx.Object) (*int64, error) {
 
 // queryVersion is if_version from the query string.
 func queryVersion(r *http.Request) (*int64, error) {
-	q := r.URL.Query()
+	q := httpx.Query(r)
 	if !q.Has("if_version") {
 		return nil, nil
 	}
@@ -97,7 +96,7 @@ func queryVersion(r *http.Request) (*int64, error) {
 
 // flag reads a true/false query parameter in any letter case; absent is false.
 func flag(r *http.Request, name string) (bool, error) {
-	q := r.URL.Query()
+	q := httpx.Query(r)
 	if !q.Has(name) {
 		return false, nil
 	}
@@ -287,8 +286,9 @@ func (a *API) putReplica(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) scanData(w http.ResponseWriter, r *http.Request) {
-	prefix := r.URL.Query().Get("prefix")
-	if !r.URL.Query().Has("prefix") || !contract.ValidPrefix(prefix) {
+	q := httpx.Query(r)
+	prefix := q.Get("prefix")
+	if !q.Has("prefix") || !contract.ValidPrefix(prefix) {
 		fail(w, r, httpx.Invalid("prefix must be one of %s", strings.Join(contract.ScanPrefixes, ", ")))
 		return
 	}
@@ -337,9 +337,9 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, httpx.Invalid("a node cannot sync from itself"))
 		return
 	}
-	// Not cancelled when the caller hangs up: the pass carries on and the epoch
+	// The pass carries on if the caller hangs up (see httpx.Wrap); the epoch
 	// fence decides whether its writes may land.
-	result, err := a.Syncer.Run(context.WithoutCancel(r.Context()), sourceURL, final, epoch)
+	result, err := a.Syncer.Run(r.Context(), sourceURL, final, epoch)
 	var failed *SyncFailed
 	switch {
 	case errors.As(err, &failed):

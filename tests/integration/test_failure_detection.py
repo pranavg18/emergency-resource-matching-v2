@@ -5,6 +5,7 @@ and a 1 s timeout so the tests are quick.
 
 import time
 
+import pytest
 import requests
 
 from tests.integration.conftest import wait_until
@@ -120,3 +121,55 @@ def test_a_frozen_node_is_readmitted_by_its_next_heartbeat(start_cluster):
     # shard's only in-sync member it resumes as primary without a sync.
     assert wait_until(lambda: cluster.state_of(paused) == "UP", timeout=5)
     assert get(cluster).json()["value"] == '{"n":1}'
+
+
+def test_a_caller_that_hangs_up_does_not_take_nodes_down(start_cluster):
+    """A caller giving up early is not a sign that the storage node failed."""
+    # Long heartbeat timeout: only a data call can mark a node DOWN here.
+    cluster = start_cluster(replicas=2, shards=(1,), heartbeat_timeout_ms=30000)
+    assert wait_until(lambda: in_sync(cluster, "s1-a", "s1-b"), timeout=10)
+    put(cluster, '{"n":1}')
+    primary, replica = cluster.nodes["s1-a"], cluster.nodes["s1-b"]
+    record = f"{cluster.url}/data/{KEY}"
+
+    for method, url, body in (
+        ("GET", record, None),
+        ("GET", f"{cluster.url}/data?prefix=request:", None),
+        ("PUT", record, {"value": '{"n":2}'}),
+    ):
+        # Hold the primary up briefly, well within the coordinator's 2 s limit,
+        # so the caller always leaves in the middle of the call to it.
+        primary.pause()
+        try:
+            with pytest.raises(requests.Timeout):
+                requests.request(method, url, json=body, timeout=0.3)
+            time.sleep(0.3)
+        finally:
+            primary.resume()
+        # Had the primary been marked DOWN, the replica would have replaced it.
+        assert shard_view(cluster)["primary"] == "s1-a", (method, url)
+        assert in_sync(cluster, "s1-a", "s1-b"), (method, url)
+
+    # The abandoned write was carried through on both copies.
+    assert wait_until(lambda: raw(replica)["value"] == '{"n":2}', timeout=5)
+    assert raw(replica) == raw(primary)
+
+
+def test_failover_completes_when_the_caller_gives_up_first(start_cluster):
+    """The services time out after 2 s, as the coordinator's call to a node
+    does, so with a frozen primary the caller may be gone before the failover."""
+    cluster = start_cluster(replicas=2, shards=(1,), heartbeat_timeout_ms=30000)
+    assert wait_until(lambda: in_sync(cluster, "s1-a", "s1-b"), timeout=10)
+    put(cluster, '{"n":1}')
+    primary, replica = cluster.nodes["s1-a"], cluster.nodes["s1-b"]
+
+    primary.pause()
+    try:
+        with pytest.raises(requests.Timeout):
+            requests.put(f"{cluster.url}/data/{KEY}", json={"value": '{"n":2}'}, timeout=0.5)
+        assert wait_until(lambda: raw(replica)["value"] == '{"n":2}', timeout=6)
+        assert shard_view(cluster)["primary"] == "s1-b"
+        assert cluster.state_of("s1-b") == "UP"
+        assert put(cluster, '{"n":3}').status_code == 200
+    finally:
+        primary.resume()

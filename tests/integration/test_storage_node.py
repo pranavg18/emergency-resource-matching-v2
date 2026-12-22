@@ -7,6 +7,8 @@ import re
 import pytest
 import requests
 
+from tests.integration.conftest import send_exactly
+
 KEY = "request:11111111-1111-4111-8111-111111111111"
 OTHER_KEY = "request:22222222-2222-4222-8222-222222222222"
 RESOURCE_KEY = "resource:33333333-3333-4333-8333-333333333333"
@@ -118,6 +120,18 @@ def test_delete_missing_or_deleted_key_is_404(node):
 def test_include_deleted_must_be_a_boolean(node):
     response = get(node, KEY, include_deleted="maybe")
     assert response.status_code == 400
+
+
+def test_malformed_query_parameters_are_refused_not_ignored(node):
+    """Ignoring a bad if_version would turn the delete into an unconditional one."""
+    put(node, KEY, '{"n":1}')
+    path = f"/internal/data/{KEY}"
+    for query in ("if_version=%zz", "if_version=1%", "if_version=1;x=2"):
+        status, body = send_exactly(node, "DELETE", f"{path}?{query}")
+        assert (status, body["error"]["code"]) == (400, "INVALID_REQUEST"), query
+    assert get(node, KEY).json()["version"] == 1  # still there
+    for query in ("include_deleted=%zz", "include_deleted=true;"):
+        assert send_exactly(node, "GET", f"{path}?{query}")[0] == 400, query
 
 
 @pytest.mark.parametrize(
