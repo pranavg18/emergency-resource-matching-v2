@@ -3,14 +3,42 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
+      - run: go vet ./...
+      - run: go test -race ./...
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The HTTP suite runs against both storage-layer implementations
+        # while the Python one is still in the repository.
+        storage-layer: [go, python]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - run: pip install -r requirements-dev.txt
       - run: python -m ruff check .
       - run: python -m pytest tests -q
+        env:
+          STORAGE_LAYER_IMPL: ${{ matrix.storage-layer }}
       - run: docker compose config --quiet
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t emergency/coordinator:ci -f cmd/coordinator/Dockerfile .
+      - run: docker build -t emergency/storage-node:ci -f cmd/storage-node/Dockerfile .

@@ -146,10 +146,10 @@ kubectl -n "$NAMESPACE" wait --for=condition=Ready "pod/storage-$primary-0" --ti
 wait_for 60 "$primary to finish syncing and rejoin" node_in_sync "$primary"
 cluster_table
 echo "  $primary is back as the replica. Reading straight from its own storage (not via the coordinator):"
+# Through the API server's pod proxy: the storage image has no shell or
+# client tools to exec into.
 for key in "$KEY" "$OUTAGE_KEY"; do
-  kubectl -n "$NAMESPACE" exec "storage-$primary-0" -- python -c \
-    "import urllib.request, sys; print('  ', urllib.request.urlopen(sys.argv[1]).read().decode())" \
-    "http://localhost:8080/internal/data/$key"
+  echo "   $(kubectl get --raw "/api/v1/namespaces/$NAMESPACE/pods/storage-$primary-0:8080/proxy/internal/data/$key")"
 done
 
 step "Done: service continued through the failure, and the node recovered the writes it missed"
