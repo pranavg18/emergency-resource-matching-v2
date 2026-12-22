@@ -1,12 +1,11 @@
 """Start storage-layer components as real processes and talk to them over HTTP.
 
 These tests never import the coordinator or storage node: they only know a
-base URL. That keeps them valid for any implementation of the contract.
+base URL, so they hold any implementation to the contract.
 
-Which implementation runs is chosen per component by environment variable:
-`STORAGE_LAYER_IMPL` sets both, and `COORDINATOR_IMPL` or `STORAGE_NODE_IMPL`
-override it for one. Each is `python` (the default) or `go`. A Go binary is
-built from `cmd/<component>` into `bin/` once per test session.
+The components are the Go binaries in `cmd/`. With Go installed, each is built
+into `bin/` once per test session. Without it (for example in a Python-only
+container), prebuilt binaries already in `bin/` are used.
 """
 
 from __future__ import annotations
@@ -14,8 +13,8 @@ from __future__ import annotations
 import os
 import signal
 import socket
+import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -38,41 +37,30 @@ def _port_in_use(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
-IMPLEMENTATIONS = ("python", "go")
-_IMPL_VARIABLES = {"storage-node": "STORAGE_NODE_IMPL", "coordinator": "COORDINATOR_IMPL"}
 _built: set[str] = set()
 
 
-def implementation(component: str) -> str:
-    impl = os.environ.get(_IMPL_VARIABLES[component]) or os.environ.get("STORAGE_LAYER_IMPL") or "python"
-    if impl not in IMPLEMENTATIONS:
-        raise pytest.UsageError(f"{_IMPL_VARIABLES[component]} must be one of {IMPLEMENTATIONS}, got {impl!r}")
-    return impl
-
-
-def _go_binary(component: str) -> Path:
+def _binary(component: str) -> Path:
+    """`bin/<component>`, built from `cmd/<component>` once per session when Go is installed."""
     binary = REPO_ROOT / "bin" / component
-    if component not in _built:
+    if component in _built:
+        return binary
+    if shutil.which("go") is None:
+        if not binary.exists():
+            pytest.fail(f"needs Go to build ./cmd/{component}, or a prebuilt {binary.relative_to(REPO_ROOT)}")
+    else:
         result = subprocess.run(
             ["go", "build", "-o", str(binary), f"./cmd/{component}"],
             cwd=REPO_ROOT, capture_output=True, text=True,
         )
         if result.returncode != 0:
             pytest.fail(f"go build ./cmd/{component} failed:\n{result.stdout}{result.stderr}")
-        _built.add(component)
+    _built.add(component)
     return binary
 
 
-def _command(component: str, port: int, impl: Optional[str] = None) -> list[str]:
-    if (impl or implementation(component)) == "go":
-        return [str(_go_binary(component)), "-listen", f"127.0.0.1:{port}"]
-    package = {"storage-node": "storage_node", "coordinator": "coordinator"}[component]
-    return [
-        sys.executable, "-m", "gunicorn",
-        "-c", f"{package}/gunicorn.conf.py",
-        "--bind", f"127.0.0.1:{port}",
-        f"{package}.app:create_app()",
-    ]
+def _command(component: str, port: int) -> list[str]:
+    return [str(_binary(component)), "-listen", f"127.0.0.1:{port}"]
 
 
 def wait_until(predicate: Callable[[], bool], timeout: float = 10.0, interval: float = 0.05) -> bool:
@@ -87,13 +75,9 @@ def wait_until(predicate: Callable[[], bool], timeout: float = 10.0, interval: f
 class Server:
     """One component running as a subprocess on a fixed local port."""
 
-    def __init__(
-        self, component: str, env: dict[str, str], log_dir: Path, port: Optional[int] = None,
-        impl: Optional[str] = None,
-    ):
+    def __init__(self, component: str, env: dict[str, str], log_dir: Path, port: Optional[int] = None):
         self.component = component
         self.env = env
-        self.impl = impl  # None: whatever the environment variables choose
         self.port = port or free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.log_path = log_dir / f"{component}-{self.port}.log"
@@ -102,10 +86,10 @@ class Server:
     def start(self) -> "Server":
         env = {**os.environ, **self.env}
         log_file = open(self.log_path, "ab")
-        # Own process group, so stop() and kill() reach gunicorn's worker too,
-        # not only its master. A kill then behaves like a container dying.
+        # Own process group, so stop() and kill() reach the whole process tree.
+        # A kill then behaves like a container dying.
         self.proc = subprocess.Popen(
-            _command(self.component, self.port, self.impl),
+            _command(self.component, self.port),
             cwd=REPO_ROOT, env=env, stdout=log_file, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
@@ -136,7 +120,7 @@ class Server:
             os.killpg(self.proc.pid, signal.SIGKILL)
             self.proc.wait(timeout=5)
         if sig == signal.SIGKILL:
-            # The killed worker may outlive the master briefly; wait for the port.
+            # The socket can stay bound for a moment after a kill; wait for the port.
             wait_until(lambda: not _port_in_use(self.port), timeout=5)
 
     def kill(self) -> None:
@@ -175,7 +159,6 @@ def start_storage_node(tmp_path, servers):
         shard: int = 0,
         coordinator_url: Optional[str] = None,
         data_dir: Optional[Path] = None,
-        impl: Optional[str] = None,
     ) -> Server:
         port = free_port()
         env = {
@@ -187,7 +170,7 @@ def start_storage_node(tmp_path, servers):
             "COORDINATOR_URL": coordinator_url or f"http://127.0.0.1:{free_port()}",
             "LOG_LEVEL": "DEBUG",
         }
-        server = Server("storage-node", env, tmp_path, port=port, impl=impl)
+        server = Server("storage-node", env, tmp_path, port=port)
         servers.append(server)
         return server.start()
 
