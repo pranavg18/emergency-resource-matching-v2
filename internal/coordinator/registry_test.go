@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,12 @@ func newTestRegistry(synced *[]string) *Registry {
 
 func mustRegister(t *testing.T, r *Registry, id string, shard int) NodeInfo {
 	t.Helper()
-	node, err := r.Register(id, shard, "http://"+id, 0)
+	return mustRegisterStore(t, r, id, shard, "store-of-"+id)
+}
+
+func mustRegisterStore(t *testing.T, r *Registry, id string, shard int, storeID string) NodeInfo {
+	t.Helper()
+	node, err := r.Register(Registration{NodeID: id, Shard: shard, URL: "http://" + id, StoreID: storeID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +46,7 @@ func TestAdmission(t *testing.T) {
 	if len(synced) != 1 || synced[0] != "s0-b" {
 		t.Fatalf("sync requested for %v", synced)
 	}
-	if _, err := r.Register("s0-a", 1, "http://x", 0); err == nil {
+	if _, err := r.Register(Registration{NodeID: "s0-a", Shard: 1, URL: "http://x"}); err == nil {
 		t.Fatal("a node changed shard")
 	}
 }
@@ -67,7 +73,7 @@ func TestPrimaryFailurePromotesAnInSyncReplica(t *testing.T) {
 	r := newTestRegistry(nil)
 	mustRegister(t, r, "s2-a", 2)
 	mustRegister(t, r, "s2-b", 2)
-	if !r.MarkInSync("s2-b") {
+	if !r.MarkInSync("s2-b", "store-of-s2-b") {
 		t.Fatal("MarkInSync failed")
 	}
 	r.MarkDown("s2-a", "test")
@@ -109,7 +115,11 @@ func TestMarkDownIfStaleSparesANodeThatJustHeartbeat(t *testing.T) {
 // yet, and shard 1's in-sync set read from disk.
 func restarted(inSync ...string) *Registry {
 	r := newTestRegistry(nil)
-	r.Restore([][]string{{}, inSync, {}}, func([][]string) error { return nil })
+	stores := map[string]string{}
+	for _, id := range inSync {
+		stores[id] = "store-of-" + id
+	}
+	r.Restore(&SavedState{InSync: [][]string{{}, inSync, {}}, Stores: stores}, func(SavedState) error { return nil })
 	return r
 }
 
@@ -151,12 +161,12 @@ func TestPersistSavesEveryChangeOnceAndRetriesAFailedSave(t *testing.T) {
 	r := newTestRegistry(nil)
 	var got [][]string
 	saves, broken := 0, false
-	r.Restore(nil, func(sets [][]string) error {
+	r.Restore(nil, func(state SavedState) error {
 		if broken {
 			return errors.New("disk full")
 		}
 		saves++
-		got = sets
+		got = state.InSync
 		return nil
 	})
 	check := func(step string, wantSaves int, want ...string) {
@@ -172,22 +182,107 @@ func TestPersistSavesEveryChangeOnceAndRetriesAFailedSave(t *testing.T) {
 	}
 	check("start", 1)
 	mustRegister(t, r, "s1-a", 1)
-	check("first node", 2, "s1-a")
+	check("an empty first node is only provisional", 2)
+	if err := r.Acknowledge(1, map[string]bool{"s1-a": true}); err != nil {
+		t.Fatal(err)
+	}
+	check("first acknowledged write", 3, "s1-a")
 	mustRegister(t, r, "s1-b", 1)
-	check("a SYNCING node is not in the set", 2, "s1-a")
-	r.MarkInSync("s1-b")
-	check("synced", 3, "s1-a", "s1-b")
+	check("a SYNCING node is not in the set", 3, "s1-a")
+	r.MarkInSync("s1-b", "store-of-s1-b")
+	check("synced", 4, "s1-a", "s1-b")
 	r.MarkDown("s1-a", "test")
 	broken = true
 	if r.Persist() == nil {
 		t.Fatal("a failed save was reported as done")
 	}
 	broken = false
-	check("retried", 4, "s1-b")
+	check("retried", 5, "s1-b")
 	if _, err := r.Heartbeat("s1-a"); err != nil {
 		t.Fatal(err)
 	}
-	r.MarkInSync("s1-a")
+	r.MarkInSync("s1-a", "store-of-s1-a")
 	mustRegister(t, r, "s1-a", 1) // it restarted before anyone noticed: it must sync again
-	check("restarted while UP", 5, "s1-b")
+	check("restarted while UP", 6, "s1-b")
+}
+
+func TestAfterARestartANodeThatLostItsDiskDoesNotLead(t *testing.T) {
+	r := restarted("s1-a", "s1-b")
+	if a := mustRegisterStore(t, r, "s1-a", 1, "new disk"); a.State != Syncing {
+		t.Fatalf("node with a new disk = %s, want SYNCING", a.State)
+	}
+	if p := r.Primary(1); p != nil {
+		t.Fatalf("primary = %+v before the node with the data is back", p)
+	}
+	if b := mustRegister(t, r, "s1-b", 1); b.State != Up || b.Role != RolePrimary {
+		t.Fatalf("node with the data = %s %s, want UP primary", b.State, b.Role)
+	}
+	if r.MarkInSync("s1-a", "store-of-s1-a") {
+		t.Fatal("a sync into the old disk counted for the new one")
+	}
+	if !r.MarkInSync("s1-a", "new disk") {
+		t.Fatal("the new disk did not join the in-sync set after its sync")
+	}
+}
+
+func TestAShardWhoseOnlyUpToDateDiskIsLostWaits(t *testing.T) {
+	r := newTestRegistry(nil)
+	mustRegister(t, r, "s1-a", 1)
+	mustRegister(t, r, "s1-b", 1) // SYNCING: only s1-a has everything
+	if a := mustRegisterStore(t, r, "s1-a", 1, "new disk"); a.State != Syncing {
+		t.Fatalf("node with a new disk = %s, want SYNCING", a.State)
+	}
+	r.MarkDown("s1-a", "test")
+	for _, id := range []string{"s1-a", "s1-b"} { // coming back does not change what they hold
+		if node, _ := r.Heartbeat(id); node.State != Syncing {
+			t.Fatalf("%s = %s, want SYNCING", id, node.State)
+		}
+	}
+	if p := r.Primary(1); p != nil {
+		t.Fatalf("primary = %+v, want none", p)
+	}
+	if a := mustRegister(t, r, "s1-a", 1); a.State != Up || a.Role != RolePrimary { // its old disk is back
+		t.Fatalf("node with its old disk = %s %s, want UP primary", a.State, a.Role)
+	}
+}
+
+func TestStoreIDsAreLearnedAfterAnUpgrade(t *testing.T) {
+	r := newTestRegistry(nil)
+	var saved SavedState
+	r.Restore(&SavedState{InSync: [][]string{{}, {"s1-a", "s1-b"}, {}}}, func(state SavedState) error { saved = state; return nil })
+	if a := mustRegister(t, r, "s1-a", 1); a.State != Up {
+		t.Fatalf("member saved without a store id = %s, want UP", a.State)
+	}
+	mustRegister(t, r, "s1-b", 1)
+	r.MarkInSync("s1-b", "store-of-s1-b")
+	if err := r.Persist(); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]string{"s1-a": "store-of-s1-a", "s1-b": "store-of-s1-b"}; !reflect.DeepEqual(saved.Stores, want) {
+		t.Fatalf("saved stores = %v, want %v", saved.Stores, want)
+	}
+}
+
+func TestWithNoSavedSetAnEmptyNodeGivesWayToOneThatHasData(t *testing.T) {
+	withData := Registration{NodeID: "s1-b", Shard: 1, URL: "http://s1-b", StoreID: "b", MaxVersion: 3}
+	r := newTestRegistry(nil)
+	mustRegister(t, r, "s1-a", 1) // empty, and first
+	if b, _ := r.Register(withData); b.State != Up || b.Role != RolePrimary {
+		t.Fatalf("node with data = %s %s, want UP primary", b.State, b.Role)
+	}
+	if a := r.Node("s1-a"); a.State != Syncing || a.Role != RoleReplica {
+		t.Fatalf("empty node = %s %s, want SYNCING replica", a.State, a.Role)
+	}
+	if view := r.Snapshot()[1]; view.Primary != "s1-b" || len(view.InSync) != 1 || view.InSync[0] != "s1-b" {
+		t.Fatalf("shard = %+v, want s1-b alone", view)
+	}
+
+	r = newTestRegistry(nil)
+	mustRegister(t, r, "s1-a", 1)
+	if err := r.Acknowledge(1, map[string]bool{"s1-a": true}); err != nil { // now s1-a has data to protect
+		t.Fatal(err)
+	}
+	if b, _ := r.Register(withData); b.State != Syncing {
+		t.Fatalf("node with data after an acknowledged write = %s, want SYNCING", b.State)
+	}
 }

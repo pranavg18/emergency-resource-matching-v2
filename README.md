@@ -19,11 +19,12 @@ and release are safe. A sweeper republishes requests after broker outages and
 repairs abandoned claims. Storage errors retry without consuming search attempts.
 
 The coordinator saves which nodes of each shard hold every acknowledged write, so
-a restart never promotes a node that missed some: the shard answers 503 until an
-up-to-date node is back. If that node is gone for good, stop the coordinator,
-delete its volume and start it again. Each shard then trusts the first node to
-register, so do this only while every other shard has both nodes up to date
-(`in_sync` in `/cluster`). Writes that only the lost node had are gone.
+a restart never promotes a node that missed some, or one that came back with an
+empty disk: the shard answers 503 until an up-to-date node is back. If its data is
+gone for good, stop the coordinator, delete its volume and start it again. Each
+shard then trusts the first node to register that has data, so do this only while
+every other shard has both nodes up to date (`in_sync` in `/cluster`). Writes that
+only the lost disk had are gone.
 
 ## Run
 

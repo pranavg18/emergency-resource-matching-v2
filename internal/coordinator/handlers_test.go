@@ -21,10 +21,10 @@ func newTestCluster(t *testing.T) (http.Handler, *Registry) {
 	t.Cleanup(node.Close)
 	registry := newTestRegistry(nil)
 	for _, id := range []string{"s0-a", "s1-a", "s2-a", "s0-b", "s1-b", "s2-b"} {
-		if _, err := registry.Register(id, int(id[1]-'0'), node.URL, 0); err != nil {
+		if _, err := registry.Register(Registration{NodeID: id, Shard: int(id[1] - '0'), URL: node.URL}); err != nil {
 			t.Fatal(err)
 		}
-		if strings.HasSuffix(id, "-b") && !registry.MarkInSync(id) {
+		if strings.HasSuffix(id, "-b") && !registry.MarkInSync(id, "") {
 			t.Fatalf("%s is not in sync", id)
 		}
 	}

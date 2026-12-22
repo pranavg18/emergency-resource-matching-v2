@@ -12,7 +12,7 @@ import (
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
 )
 
-// MaxNodeIDLength bounds node ids, in characters.
+// MaxNodeIDLength bounds node ids and store ids, in characters.
 const MaxNodeIDLength = 64
 
 // QuietPaths are polled every few seconds and logged at DEBUG.
@@ -110,7 +110,16 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	node, err := a.Registry.Register(id, int(shard), strings.TrimRight(url, "/"), maxVersion)
+	storeID := ""
+	if body.Has("store_id") {
+		if storeID, ok = body.String("store_id"); !ok || utf8.RuneCountInString(storeID) > MaxNodeIDLength {
+			reply(w, r, nil, httpx.Invalid("store_id must be a string of at most %d characters", MaxNodeIDLength))
+			return
+		}
+	}
+	node, err := a.Registry.Register(Registration{
+		NodeID: id, Shard: int(shard), URL: strings.TrimRight(url, "/"), StoreID: storeID, MaxVersion: maxVersion,
+	})
 	var conflict *RegistryError
 	if errors.As(err, &conflict) {
 		reply(w, r, nil, httpx.Invalid("%s", conflict.Message))

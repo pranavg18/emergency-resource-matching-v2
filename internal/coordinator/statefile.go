@@ -12,23 +12,24 @@ import (
 // StateFileName is the state file inside DATA_DIR.
 const StateFileName = "in-sync.json"
 
-// StateFile keeps each shard's in-sync set across coordinator restarts, as
-// readable JSON:
-//
-//	{"in_sync": [["s0-a", "s0-b"], ["s1-a"], []]}
-//
-// one list of node ids per shard, in shard order. An empty list means the
-// shard has never had a node.
-type StateFile struct{ Path string }
-
-type savedState struct {
+// SavedState is what the coordinator remembers across restarts.
+type SavedState struct {
+	// InSync is each shard's in-sync set, in shard order.
 	InSync [][]string `json:"in_sync"`
+	// Stores is the store id each of those nodes had. A file from before store
+	// ids has none.
+	Stores map[string]string `json:"stores,omitempty"`
 }
 
-// Load returns the saved sets, or nil if there is no file yet. A file that
+// StateFile keeps a SavedState on disk as readable JSON:
+//
+//	{"in_sync":[["s0-a","s0-b"],["s1-a"],[]],"stores":{"s0-a":"K7…","s0-b":"QX…","s1-a":"3M…"}}
+type StateFile struct{ Path string }
+
+// Load returns the saved state, or nil if there is no file yet. A file that
 // cannot be read is an error, never "no file": starting without the sets
 // could promote a node that lacks acknowledged writes.
-func (f StateFile) Load(shardCount int) ([][]string, error) {
+func (f StateFile) Load(shardCount int) (*SavedState, error) {
 	raw, err := os.ReadFile(f.Path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -36,20 +37,20 @@ func (f StateFile) Load(shardCount int) ([][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var state savedState
+	var state SavedState
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return nil, fmt.Errorf("%s is not valid: %w", f.Path, err)
 	}
 	if len(state.InSync) != shardCount {
 		return nil, fmt.Errorf("%s is not valid: it lists %d shards, not %d", f.Path, len(state.InSync), shardCount)
 	}
-	return state.InSync, nil
+	return &state, nil
 }
 
 // Save replaces the file and returns once the new one is on disk. A crash at
 // any point leaves either the old file or the new one, never a mixture.
-func (f StateFile) Save(sets [][]string) error {
-	raw, err := json.Marshal(savedState{InSync: sets})
+func (f StateFile) Save(state SavedState) error {
+	raw, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}

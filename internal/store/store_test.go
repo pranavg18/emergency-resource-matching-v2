@@ -83,3 +83,47 @@ func TestDeleteLeavesATombstoneInTheDigest(t *testing.T) {
 		t.Fatalf("scan returned a tombstone: %+v", records)
 	}
 }
+
+func TestAnIDBelongsToOneDatabaseFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	id := func(path string) string {
+		t.Helper()
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		return s.ID()
+	}
+	first := id(path)
+	if first == "" || id(path) != first {
+		t.Fatalf("id = %q, then %q after reopening", first, id(path))
+	}
+	if other := id(filepath.Join(t.TempDir(), FileName)); other == first {
+		t.Fatalf("two files share the id %q", first)
+	}
+}
+
+// Files written before ids existed have only the kv table.
+func TestAFileWithoutAnIDGetsOneAndKeepsItsRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(key, "{}", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("DROP TABLE meta"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if rec, err := s.Get(key); err != nil || rec == nil || rec.Value != "{}" || s.ID() == "" {
+		t.Fatalf("row = %+v, %v; id = %q", rec, err, s.ID())
+	}
+}

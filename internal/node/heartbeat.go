@@ -30,7 +30,8 @@ const (
 type Heartbeat struct {
 	Config     Config
 	Client     *http.Client
-	MaxVersion func() int64
+	StoreID    string
+	MaxVersion func() (int64, error)
 	Logger     *slog.Logger
 
 	registered bool
@@ -84,11 +85,19 @@ func (h *Heartbeat) post(ctx context.Context, path string, body any) (httpx.Repl
 }
 
 func (h *Heartbeat) register(ctx context.Context) bool {
+	// Not registering beats claiming 0: the coordinator would take this node
+	// for an empty one.
+	maxVersion, err := h.MaxVersion()
+	if err != nil {
+		h.failed(fmt.Sprintf("cannot register: reading the store failed: %v", err))
+		return false
+	}
 	body := map[string]any{
 		"node_id":     h.Config.NodeID,
 		"shard":       h.Config.Shard,
 		"url":         h.Config.NodeURL,
-		"max_version": h.MaxVersion(),
+		"store_id":    h.StoreID,
+		"max_version": maxVersion,
 	}
 	reply, err := h.post(ctx, "/internal/nodes/register", body)
 	if err != nil {

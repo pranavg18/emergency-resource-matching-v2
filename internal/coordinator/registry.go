@@ -54,15 +54,29 @@ type NodeInfo struct {
 	URL           string
 	State         string
 	Role          string
+	StoreID       string // identifies the node's database; "" if it did not say
 	MaxVersion    int64
 	LastHeartbeat time.Time // also carries Go's monotonic reading, used for timeouts
 }
 
 type shardInfo struct {
 	shard   int
-	primary string // "" when the shard has none
-	inSync  map[string]bool
+	primary string            // "" when the shard has none
+	inSync  map[string]string // member node id -> the store id it is in sync with
 	nodes   map[string]*NodeInfo
+
+	// provisional: an empty node leads because no in-sync set was saved, and
+	// nothing has been acknowledged since. Normal for a new shard, but after a
+	// reset another node may still have data, so that node takes over.
+	provisional bool
+}
+
+// holds reports whether node is in the in-sync set with the database that
+// earned it its place. A node that lost its disk comes back under the same
+// name with another one, and holds nothing.
+func (s *shardInfo) holds(node *NodeInfo) bool {
+	storeID, member := s.inSync[node.NodeID]
+	return member && (storeID == "" || storeID == node.StoreID)
 }
 
 // ShardView is a copy of one shard's state, safe to read without the lock.
@@ -87,14 +101,19 @@ type StaleNode struct {
 // Admission rule, applied when a node registers and when a node marked DOWN
 // heartbeats again:
 //
-//   - A shard with no in-sync set yet: the node becomes primary, UP.
-//   - A member of the set, while no other member is UP: it holds every
-//     acknowledged write, so it becomes primary, UP. It is now the only
-//     member, since the others miss whatever it accepts from here on.
+//   - A shard with no in-sync set yet: the node becomes primary, UP. If its
+//     database is empty that is provisional: until the first acknowledged
+//     write, a node that has data takes over when it registers.
+//   - A member of the set, with the database it had then, while no other
+//     member is UP: it holds every acknowledged write, so it becomes primary,
+//     UP. It is now the only member, since the others miss whatever it accepts
+//     from here on.
 //   - Otherwise another node has writes this one may lack. It becomes a
 //     SYNCING replica, leaves the in-sync set, and a sync is requested. If it
 //     was the primary, an in-sync UP node takes over. If no member is UP, the
-//     shard waits (503) for one rather than lose writes.
+//     shard waits (503) for one rather than lose writes. That includes a sole
+//     member that lost its database: it stays in the set, since only a person
+//     can decide to go on without the writes it had.
 type Registry struct {
 	mu          sync.Mutex
 	shards      []*shardInfo
@@ -103,17 +122,17 @@ type Registry struct {
 	logger      *slog.Logger
 	now         func() time.Time
 
-	save    func(sets [][]string) error // nil in tests that need no restart
-	saveMu  sync.Mutex                  // held across a save; taken before mu
-	changes int64                       // counts changes to any in-sync set
-	saved   int64                       // the value of changes the last save covered
+	save    func(SavedState) error // nil in tests that need no restart
+	saveMu  sync.Mutex             // held across a save; taken before mu
+	changes int64                  // counts changes to any in-sync set
+	saved   int64                  // the value of changes the last save covered
 }
 
 // NewRegistry returns an empty registry for shardCount shards.
 func NewRegistry(shardCount int, onNeedsSync func(string), logger *slog.Logger) *Registry {
 	r := &Registry{shardOf: map[string]int{}, onNeedsSync: onNeedsSync, logger: logger, now: time.Now}
 	for s := 0; s < shardCount; s++ {
-		r.shards = append(r.shards, &shardInfo{shard: s, inSync: map[string]bool{}, nodes: map[string]*NodeInfo{}})
+		r.shards = append(r.shards, &shardInfo{shard: s, inSync: map[string]string{}, nodes: map[string]*NodeInfo{}})
 	}
 	if r.onNeedsSync == nil {
 		r.onNeedsSync = func(string) {}
@@ -124,10 +143,12 @@ func NewRegistry(shardCount int, onNeedsSync func(string), logger *slog.Logger) 
 // Restore starts from the in-sync sets an earlier process saved (nil if
 // none), and from then on Persist writes them with save. Call it before the
 // registry is used.
-func (r *Registry) Restore(sets [][]string, save func(sets [][]string) error) {
-	for shard, ids := range sets {
-		for _, id := range ids {
-			r.shards[shard].inSync[id] = true
+func (r *Registry) Restore(state *SavedState, save func(SavedState) error) {
+	if state != nil {
+		for shard, ids := range state.InSync {
+			for _, id := range ids {
+				r.shards[shard].inSync[id] = state.Stores[id]
+			}
 		}
 	}
 	r.save = save
@@ -137,7 +158,7 @@ func (r *Registry) Restore(sets [][]string, save func(sets [][]string) error) {
 // Persist returns once the in-sync sets on disk are as current as those in
 // memory; it writes only if they changed.
 //
-// The router calls it before acknowledging a write. A node that missed the
+// Acknowledge calls it before a write is acknowledged. A node that missed the
 // write has left the set in memory by then, so the set on disk never holds a
 // node that lacks an acknowledged write, and any member may lead after a
 // restart. A set on disk that is too small is safe: the missing node syncs.
@@ -156,12 +177,21 @@ func (r *Registry) Persist() error {
 		return nil
 	}
 	changes := r.changes
-	sets := make([][]string, len(r.shards))
+	state := SavedState{InSync: make([][]string, len(r.shards)), Stores: map[string]string{}}
 	for i, info := range r.shards {
-		sets[i] = sortedKeys(info.inSync)
+		if info.provisional {
+			state.InSync[i] = []string{} // still open to a node that has data
+			continue
+		}
+		state.InSync[i] = sortedKeys(info.inSync)
+		for id, storeID := range info.inSync {
+			if storeID != "" {
+				state.Stores[id] = storeID
+			}
+		}
 	}
 	r.mu.Unlock()
-	if err := r.save(sets); err != nil {
+	if err := r.save(state); err != nil {
 		return fmt.Errorf("saving the in-sync sets: %w", err)
 	}
 	r.mu.Lock()
@@ -173,9 +203,19 @@ func (r *Registry) Persist() error {
 // ShardCount is the number of shards.
 func (r *Registry) ShardCount() int { return len(r.shards) }
 
+// Registration is what a node says about itself.
+type Registration struct {
+	NodeID     string
+	Shard      int
+	URL        string
+	StoreID    string // "" if the node does not send one
+	MaxVersion int64  // 0 if its database is empty
+}
+
 // Register records a node (new, or re-registering after its own restart or
 // the coordinator's) and applies the admission rule.
-func (r *Registry) Register(nodeID string, shard int, url string, maxVersion int64) (NodeInfo, error) {
+func (r *Registry) Register(reg Registration) (NodeInfo, error) {
+	nodeID, shard := reg.NodeID, reg.Shard
 	r.mu.Lock()
 	if known, ok := r.shardOf[nodeID]; ok && known != shard {
 		r.mu.Unlock()
@@ -187,20 +227,31 @@ func (r *Registry) Register(nodeID string, shard int, url string, maxVersion int
 		node = &NodeInfo{NodeID: nodeID, Shard: shard, State: Syncing, Role: RoleReplica}
 		info.nodes[nodeID] = node
 	}
-	node.URL = url
-	node.MaxVersion = maxVersion
+	node.URL, node.StoreID, node.MaxVersion = reg.URL, reg.StoreID, reg.MaxVersion
 	node.LastHeartbeat = r.now()
 	r.shardOf[nodeID] = shard
-	unproven := len(info.inSync) == 0 && maxVersion > 0
+	if info.provisional && reg.MaxVersion > 0 {
+		r.stepDownLocked(info)
+	}
+	unproven := len(info.inSync) == 0 && reg.MaxVersion > 0
+	info.provisional = info.provisional || len(info.inSync) == 0 && reg.MaxVersion == 0
+	_, member := info.inSync[nodeID]
+	lostData := member && !info.holds(node)
 	needsSync := r.admitLocked(info, node)
 	result, primary, members := *node, info.primary, sortedKeys(info.inSync)
 	r.mu.Unlock()
 
 	r.logger.Info(fmt.Sprintf("node %s registered for shard %d: %s %s", nodeID, shard, result.State, result.Role))
 	if unproven {
-		r.logger.Warn(fmt.Sprintf("shard %d has no saved in-sync set: trusting the data on %s, the first node to register", shard, nodeID))
+		r.logger.Warn(fmt.Sprintf("shard %d has no saved in-sync set: trusting the data on %s, the first node that has any", shard, nodeID))
 	}
-	if primary == "" {
+	if lostData {
+		r.logger.Error(fmt.Sprintf("node %s came back with another database: the data it held for shard %d is gone", nodeID, shard))
+	}
+	if lostData && len(members) == 1 && members[0] == nodeID { // no other node was in sync
+		r.logger.Error(fmt.Sprintf("shard %d is unavailable: only %s had its newest writes. Bring back its old disk, "+
+			"or reset the coordinator to accept an older copy (see the README)", shard, nodeID))
+	} else if primary == "" {
 		r.logger.Warn(fmt.Sprintf("shard %d is unavailable until one of %v returns: %s may lack acknowledged writes", shard, members, nodeID))
 	}
 	if needsSync {
@@ -265,17 +316,28 @@ func (r *Registry) Others(shard int, nodeID string) []NodeInfo {
 	return out
 }
 
-// InSyncWithin reports whether every member of the shard's in-sync set is in
-// nodeIDs.
-func (r *Registry) InSyncWithin(shard int, nodeIDs map[string]bool) bool {
+// errNodesChanged means a write is not on every in-sync node, because a node
+// came back or lost its place while the write ran.
+var errNodesChanged = errors.New("not every in-sync node has the write")
+
+// Acknowledge returns nil if a write that the nodes in holders have may be
+// acknowledged: every in-sync node has it, and the sets on disk name no node
+// that lacks it.
+func (r *Registry) Acknowledge(shard int, holders map[string]bool) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	for id := range r.shards[shard].inSync {
-		if !nodeIDs[id] {
-			return false
+	info := r.shards[shard]
+	for id := range info.inSync {
+		if !holders[id] {
+			r.mu.Unlock()
+			return errNodesChanged
 		}
 	}
-	return true
+	if info.provisional { // from here on the shard has data to protect
+		info.provisional = false
+		r.changes++
+	}
+	r.mu.Unlock()
+	return r.Persist()
 }
 
 // Readable are the nodes allowed to serve reads, best first: the UP primary,
@@ -323,9 +385,10 @@ func (r *Registry) Syncing() []string {
 }
 
 // MarkInSync makes a SYNCING node that finished its final pass an UP replica
-// in the in-sync set, able to serve reads and to be promoted. The caller must
-// hold the shard's lock, so no write can be in flight.
-func (r *Registry) MarkInSync(nodeID string) bool {
+// in the in-sync set, able to serve reads and to be promoted. storeID is the
+// database the pass filled; the node may have come back with another since.
+// The caller must hold the shard's lock, so no write can be in flight.
+func (r *Registry) MarkInSync(nodeID, storeID string) bool {
 	r.mu.Lock()
 	shard, ok := r.shardOf[nodeID]
 	if !ok {
@@ -334,12 +397,12 @@ func (r *Registry) MarkInSync(nodeID string) bool {
 	}
 	info := r.shards[shard]
 	node := info.nodes[nodeID]
-	if node.State != Syncing {
+	if node.State != Syncing || node.StoreID != storeID {
 		r.mu.Unlock()
 		return false
 	}
 	node.State, node.Role = Up, RoleReplica
-	info.inSync[nodeID] = true
+	info.inSync[nodeID] = storeID
 	r.changes++
 	r.mu.Unlock()
 	r.logger.Info(fmt.Sprintf("node %s is in sync and UP as a replica of shard %d", nodeID, shard))
@@ -373,7 +436,7 @@ func (r *Registry) markDownLocked(nodeID string) (changed bool, shard int, prima
 		return false, shard, info.primary
 	}
 	node.State = Down
-	if info.inSync[nodeID] && len(info.inSync) > 1 {
+	if _, member := info.inSync[nodeID]; member && len(info.inSync) > 1 {
 		delete(info.inSync, nodeID)
 		r.changes++
 	}
@@ -444,6 +507,19 @@ func (r *Registry) Snapshot() []ShardView {
 	return views
 }
 
+// stepDownLocked ends a provisional lead: the shard is as if it had no
+// in-sync set, and its UP nodes must sync. The failure detector asks for that
+// on its next pass. Needs r.mu held.
+func (r *Registry) stepDownLocked(info *shardInfo) {
+	for _, node := range info.nodes {
+		if node.State == Up {
+			node.State, node.Role = Syncing, RoleReplica
+		}
+	}
+	info.inSync, info.primary, info.provisional = map[string]string{}, "", false
+	r.changes++
+}
+
 // admitLocked applies the admission rule and reports whether the node needs a
 // sync. Needs r.mu held.
 func (r *Registry) admitLocked(info *shardInfo, node *NodeInfo) bool {
@@ -453,8 +529,8 @@ func (r *Registry) admitLocked(info *shardInfo, node *NodeInfo) bool {
 			otherUp = true
 		}
 	}
-	if len(info.inSync) == 0 || info.inSync[node.NodeID] && !otherUp {
-		info.inSync = map[string]bool{node.NodeID: true}
+	if len(info.inSync) == 0 || info.holds(node) && !otherUp {
+		info.inSync = map[string]string{node.NodeID: node.StoreID}
 		r.changes++
 		info.primary = node.NodeID
 		node.State, node.Role = Up, RolePrimary
@@ -465,7 +541,7 @@ func (r *Registry) admitLocked(info *shardInfo, node *NodeInfo) bool {
 		}
 		return false
 	}
-	if info.inSync[node.NodeID] {
+	if _, member := info.inSync[node.NodeID]; member && len(info.inSync) > 1 {
 		delete(info.inSync, node.NodeID)
 		r.changes++
 	}
@@ -488,7 +564,7 @@ func (r *Registry) pickPrimaryLocked(info *shardInfo) string {
 	return ""
 }
 
-func sortedKeys(set map[string]bool) []string {
+func sortedKeys(set map[string]string) []string {
 	out := make([]string, 0, len(set))
 	for id := range set {
 		out = append(out, id)
