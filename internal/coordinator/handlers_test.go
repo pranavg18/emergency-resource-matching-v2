@@ -28,8 +28,8 @@ func newTestCluster(t *testing.T) (http.Handler, *Registry) {
 			t.Fatalf("%s is not in sync", id)
 		}
 	}
-	client := httpx.NewClient()
-	api := &API{Registry: registry, Router: NewRouter(registry, client, quiet()), Client: client}
+	nodes := &Nodes{Client: httpx.NewClient()}
+	api := &API{Registry: registry, Router: NewRouter(registry, nodes, quiet()), Nodes: nodes}
 	return httpx.Wrap(api.Routes(), quiet(), QuietPaths, nil), registry
 }
 

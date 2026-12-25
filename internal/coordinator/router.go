@@ -22,14 +22,14 @@ type Router struct {
 	Metrics *Metrics // may be nil
 
 	registry *Registry
-	client   *http.Client
+	nodes    *Nodes
 	logger   *slog.Logger
 	locks    []sync.Mutex
 }
 
 // NewRouter returns a router with one lock per shard.
-func NewRouter(registry *Registry, client *http.Client, logger *slog.Logger) *Router {
-	return &Router{registry: registry, client: client, logger: logger,
+func NewRouter(registry *Registry, nodes *Nodes, logger *slog.Logger) *Router {
+	return &Router{registry: registry, nodes: nodes, logger: logger,
 		locks: make([]sync.Mutex, registry.ShardCount())}
 }
 
@@ -144,7 +144,7 @@ func (rt *Router) onPrimaryLocked(ctx context.Context, shard int, method, path s
 	if primary == nil {
 		return nodeReply{}, "", unavailable(shard, "no primary is up")
 	}
-	reply, err = callNode(ctx, rt.client, method, primary.URL, path, query, body, NodeCallTimeout)
+	reply, err = rt.nodes.call(ctx, method, primary.URL, path, query, body, NodeCallTimeout)
 	writer = primary.NodeID
 	var down *Unreachable
 	if errors.As(err, &down) {
@@ -155,7 +155,7 @@ func (rt *Router) onPrimaryLocked(ctx context.Context, shard int, method, path s
 		}
 		httpx.Logger(ctx).Warn(fmt.Sprintf("primary %s failed mid-write; retrying on %s", primary.NodeID, successor.NodeID))
 		writer = successor.NodeID
-		reply, err = callNode(ctx, rt.client, method, successor.URL, path, query, body, NodeCallTimeout)
+		reply, err = rt.nodes.call(ctx, method, successor.URL, path, query, body, NodeCallTimeout)
 		if errors.As(err, &down) {
 			rt.registry.MarkDown(successor.NodeID, "primary call failed: "+down.Reason)
 			return nodeReply{}, "", unavailable(shard, "primary and its successor did not answer")
@@ -183,7 +183,10 @@ func (rt *Router) onPrimaryLocked(ctx context.Context, shard int, method, path s
 func (rt *Router) replicateLocked(ctx context.Context, shard int, writer, key string, row replicaRow) error {
 	holders := map[string]bool{writer: true}
 	for _, replica := range rt.registry.Others(shard, writer) {
-		reply, err := callNode(ctx, rt.client, http.MethodPut, replica.URL, "/internal/replica/"+key, nil, row, NodeCallTimeout)
+		reply, err := rt.nodes.call(ctx, http.MethodPut, replica.URL, "/internal/replica/"+key, nil, row, NodeCallTimeout)
+		if errors.Is(err, errReplaced) {
+			return err // the new coordinator decides what becomes of this write
+		}
 		if err == nil && reply.Status != http.StatusOK {
 			err = fmt.Errorf("replica write answered %d: %.200s", reply.Status, reply.Raw)
 		}
@@ -219,7 +222,10 @@ func (rt *Router) readFailed(shard int, node NodeInfo, err error) {
 func (rt *Router) Get(ctx context.Context, key string) (json.RawMessage, error) {
 	shard := shardOf(key)
 	for _, node := range rt.registry.Readable(shard) {
-		reply, err := callNode(ctx, rt.client, http.MethodGet, node.URL, "/internal/data/"+key, nil, nil, NodeCallTimeout)
+		reply, err := rt.nodes.call(ctx, http.MethodGet, node.URL, "/internal/data/"+key, nil, nil, NodeCallTimeout)
+		if errors.Is(err, errReplaced) {
+			return nil, err
+		}
 		if err != nil {
 			rt.readFailed(shard, node, err)
 			continue

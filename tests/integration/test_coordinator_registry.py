@@ -140,7 +140,7 @@ def test_storage_node_registers_and_reports_keys(coordinator, start_storage_node
     assert view["keys"] == 0
 
     requests.put(
-        f"{node.url}/internal/data/request:11111111-1111-4111-8111-111111111111", json={"value": "{}"}, timeout=2
+        f"{coordinator.url}/data/request:11111111-1111-4111-8111-111111111111", json={"value": "{}"}, timeout=5
     )
     assert _node_view(coordinator, "s1-a")["keys"] == 1
 

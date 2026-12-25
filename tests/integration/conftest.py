@@ -206,6 +206,10 @@ def start_storage_node(tmp_path, servers):
     return _start
 
 
+def saved_generation(coordinator: Server) -> int:
+    return json.loads((Path(coordinator.env["DATA_DIR"]) / "in-sync.json").read_text())["generation"]
+
+
 class Cluster:
     """A coordinator plus storage nodes keyed by node id (`s0-a`, `s0-b`, ...)."""
 

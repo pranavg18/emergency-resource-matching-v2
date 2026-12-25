@@ -12,7 +12,7 @@ import uuid
 import pytest
 import requests
 
-from tests.integration.conftest import wait_until
+from tests.integration.conftest import saved_generation, wait_until
 
 KEY = "request:11111111-1111-4111-8111-111111111111"  # shard 1 (contract example)
 
@@ -170,21 +170,22 @@ def test_recovery_repairs_rows_that_diverged(pair):
     same_version, ahead = keys_on_shard(1, 2)
     unknown = keys_on_shard(1, 1)[0]
 
-    # Same version, different content: write behind the coordinator's back
-    # first, so the replicated copy (also version 1) is refused as not newer.
-    requests.put(f"{stale.url}/internal/data/{same_version}", json={"value": '{"rogue":true}'}, timeout=2)
+    def rogue(path, **body):
+        """Write behind the coordinator's back, with its generation, or the node refuses."""
+        requests.put(f"{stale.url}/internal/{path}", json={"value": '{"rogue":true}', **body}, timeout=2,
+                     headers={"X-Coordinator-Generation": str(saved_generation(pair.coordinator))}).raise_for_status()
+
+    # Same version, different content: written first, so the replicated copy
+    # (also version 1) is refused as not newer.
+    rogue(f"data/{same_version}")
     put(pair.url, same_version, '{"good":true}')
     assert raw(stale, same_version)["version"] == raw(primary, same_version)["version"] == 1
     assert raw(stale, same_version)["value"] != raw(primary, same_version)["value"]
 
     # A newer version than the primary's, and a row the primary never had.
     put(pair.url, ahead, '{"good":true}')
-    requests.put(
-        f"{stale.url}/internal/replica/{ahead}",
-        json={"value": '{"rogue":true}', "version": 9, "deleted": False, "updated_at": "2026-11-18T00:00:00.000Z"},
-        timeout=2,
-    )
-    requests.put(f"{stale.url}/internal/data/{unknown}", json={"value": '{"rogue":true}'}, timeout=2)
+    rogue(f"replica/{ahead}", version=9, deleted=False, updated_at="2026-11-18T00:00:00.000Z")
+    rogue(f"data/{unknown}")
 
     stale.kill()
     assert wait_until(lambda: pair.state_of("s1-b") == "DOWN", timeout=5)

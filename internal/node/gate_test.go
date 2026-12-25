@@ -3,6 +3,8 @@ package node
 import (
 	"errors"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,6 +68,25 @@ func TestNoOldChangeLandsOnceANewCoordinatorIsAdmitted(t *testing.T) {
 	}
 	if err := gate.Change(1, func() error { t.Error("an old change ran"); return nil }); !isStale(err) {
 		t.Errorf("the old coordinator got %v", err)
+	}
+}
+
+// The same, with the two arriving at the same moment in every possible order.
+func TestAdmissionAndAnOldChangeNeverOverlap(t *testing.T) {
+	for range 5000 {
+		gate := NewGate(1, func(int64) error { return nil })
+		var admitted atomic.Bool
+		var both sync.WaitGroup
+		both.Go(func() {
+			_ = gate.Change(1, func() error {
+				if admitted.Load() {
+					t.Error("an old change ran after the new coordinator was admitted")
+				}
+				return nil
+			})
+		})
+		both.Go(func() { _ = gate.Admit(2); admitted.Store(true) })
+		both.Wait()
 	}
 }
 

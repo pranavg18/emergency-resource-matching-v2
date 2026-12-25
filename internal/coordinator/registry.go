@@ -139,6 +139,8 @@ type Registry struct {
 	logger      *slog.Logger
 	now         func() time.Time
 
+	generation int64
+
 	save    func(SavedState) error // nil in tests that need no restart
 	saveMu  sync.Mutex             // held across a save; taken before mu
 	changes int64                  // counts changes to any in-sync set
@@ -157,11 +159,17 @@ func NewRegistry(shardCount int, onNeedsSync func(string), logger *slog.Logger) 
 	return r
 }
 
-// Restore starts from the in-sync sets an earlier process saved (nil if
-// none), and from then on Persist writes them with save. Call it before the
-// registry is used.
+// Restore starts from the state an earlier process saved (nil if none), and
+// from then on Persist writes it with save. Call it before the registry is
+// used, and Persist once before any storage node is called: the generation must
+// be on disk before a node sees it, or the next process could use it again.
+//
+// The generation is one more than the last, or the clock in milliseconds if
+// that is higher. So it also grows if someone deletes the saved state.
 func (r *Registry) Restore(state *SavedState, save func(SavedState) error) {
+	r.generation = r.now().UnixMilli()
 	if state != nil {
+		r.generation = max(r.generation, state.Generation+1)
 		for shard, ids := range state.InSync {
 			for _, id := range ids {
 				r.shards[shard].inSync[id] = state.Stores[id]
@@ -171,6 +179,9 @@ func (r *Registry) Restore(state *SavedState, save func(SavedState) error) {
 	r.save = save
 	r.changes++ // so the first Persist writes, and shows whether it can
 }
+
+// Generation is this coordinator's, set by Restore.
+func (r *Registry) Generation() int64 { return r.generation }
 
 // Persist returns once the in-sync sets on disk are as current as those in
 // memory; it writes only if they changed.
@@ -194,7 +205,7 @@ func (r *Registry) Persist() error {
 		return nil
 	}
 	changes := r.changes
-	state := SavedState{InSync: make([][]string, len(r.shards)), Stores: map[string]string{}}
+	state := SavedState{Generation: r.generation, InSync: make([][]string, len(r.shards)), Stores: map[string]string{}}
 	for i, info := range r.shards {
 		if info.provisional {
 			state.InSync[i] = []string{} // still open to a node that has data

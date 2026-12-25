@@ -55,7 +55,7 @@ func scanCluster(t *testing.T, values map[string]string, wrap func(id string, h 
 			t.Fatalf("%s is not in sync", id)
 		}
 	}
-	return NewRouter(registry, httpx.NewClient(), quiet()), registry
+	return NewRouter(registry, &Nodes{Client: httpx.NewClient()}, quiet()), registry
 }
 
 // old makes a node answer like the version before lookups: it knows only prefix.

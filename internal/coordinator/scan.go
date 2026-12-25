@@ -3,6 +3,7 @@ package coordinator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -129,7 +130,10 @@ func (rt *Router) scanShard(ctx context.Context, shard int, q scan.Query) (part,
 // them can continue where another stopped: they hold the same records.
 func (rt *Router) scanPage(ctx context.Context, shard int, q scan.Query) (part, error) {
 	for _, node := range rt.registry.Readable(shard) {
-		reply, err := callNode(ctx, rt.client, http.MethodGet, node.URL, "/internal/data", q.Values(), nil, NodeCallTimeout)
+		reply, err := rt.nodes.call(ctx, http.MethodGet, node.URL, "/internal/data", q.Values(), nil, NodeCallTimeout)
+		if errors.Is(err, errReplaced) {
+			return part{}, err
+		}
 		if err != nil {
 			rt.readFailed(shard, node, err)
 			continue

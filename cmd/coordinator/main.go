@@ -45,10 +45,11 @@ func run(listen string) error {
 		return err
 	}
 	logger := httpx.NewLogger(os.Stdout, level, "service", "coordinator")
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	signalled, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	ctx, retire := context.WithCancelCause(signalled)
+	defer retire(nil)
 
-	client := httpx.NewClient()
 	// The registry asks for a sync whenever it admits a node as SYNCING; the
 	// manager is created just below because it needs the router's shard locks.
 	var syncer *coordinator.SyncManager
@@ -56,8 +57,15 @@ func run(listen string) error {
 	if err := restore(registry, cfg.DataDir); err != nil {
 		return err
 	}
-	router := coordinator.NewRouter(registry, client, logger)
-	syncer = coordinator.NewSyncManager(registry, router, client, logger)
+	nodes := &coordinator.Nodes{
+		Client:     httpx.NewClient(),
+		Generation: registry.Generation(),
+		// Nothing this process remembers can be trusted any more. Started again,
+		// it reads what the newer coordinator saved.
+		Replaced: func(reason string) { retire(fmt.Errorf("replaced by a newer coordinator: %s", reason)) },
+	}
+	router := coordinator.NewRouter(registry, nodes, logger)
+	syncer = coordinator.NewSyncManager(registry, router, nodes, logger)
 	timings := coordinator.NewMetrics()
 	router.Metrics, syncer.Metrics = timings, timings
 	set := metrics.New(registry, timings)
@@ -71,16 +79,25 @@ func run(listen string) error {
 	}
 	go detector.Run(ctx)
 
-	api := &coordinator.API{Config: cfg, Registry: registry, Router: router, Client: client, Metrics: set.Handler()}
-	logger.Info("coordinator started")
-	return httpx.Serve(ctx, listen, httpx.Wrap(api.Routes(), logger, coordinator.QuietPaths, set.ObserveHTTP), logger)
+	api := &coordinator.API{Config: cfg, Registry: registry, Router: router, Nodes: nodes, Metrics: set.Handler()}
+	logger.Info(fmt.Sprintf("coordinator started, generation %d", registry.Generation()))
+	if err := httpx.Serve(ctx, listen, httpx.Wrap(api.Routes(), logger, coordinator.QuietPaths, set.ObserveHTTP), logger); err != nil {
+		return err
+	}
+	if signalled.Err() == nil {
+		return context.Cause(ctx)
+	}
+	return nil
 }
 
-// restore gives the registry the in-sync sets the last process saved in
-// dataDir, and saves them back to find out now, not at the first write,
-// whether that works.
+// restore gives the registry the state the last process saved in dataDir, and
+// saves it back with a new generation. That also shows now, not at the first
+// write, whether saving works.
 func restore(registry *coordinator.Registry, dataDir string) error {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return err
+	}
+	if err := coordinator.LockDir(dataDir); err != nil {
 		return err
 	}
 	state := coordinator.StateFile{Path: filepath.Join(dataDir, coordinator.StateFileName)}
