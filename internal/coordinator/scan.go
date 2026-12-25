@@ -14,8 +14,8 @@ import (
 
 // pageRows is how many rows one call to a node reads when the caller wants
 // them all. A call that takes longer than NodeCallTimeout marks the node DOWN,
-// so none may take longer the more is stored.
-const pageRows = 1000
+// so none may take longer the more is stored. Only tests change it.
+var pageRows = 1000
 
 // ScanResult is the reply to GET /data. Next is set on a page that is not the
 // last, and Total with newest.
