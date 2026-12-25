@@ -25,6 +25,8 @@ type API struct {
 	Gate    *Gate
 	Syncer  *Syncer
 	Metrics http.HandlerFunc // serves GET /metrics
+	// Register makes the node register with its coordinator again, now.
+	Register func()
 }
 
 // Routes returns the node's router. Wrap it with httpx.Wrap.
@@ -41,6 +43,7 @@ func (a *API) Routes() *httpx.Router {
 	rt.Handle("GET", "/internal/sync/digest", a.syncDigest)
 	rt.Handle("POST", "/internal/sync/run", a.syncRun)
 	rt.Handle("GET", "/internal/stats", a.stats)
+	rt.Handle("POST", "/internal/takeover", a.takeover)
 	return rt
 }
 
@@ -424,6 +427,21 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 	default:
 		httpx.WriteJSON(w, http.StatusOK, result)
 	}
+}
+
+// takeover is a new leader's first call to this node. The node refuses earlier
+// ones from now on, and registers without waiting for its next heartbeat.
+func (a *API) takeover(w http.ResponseWriter, r *http.Request) {
+	g, err := generation(r)
+	if err == nil {
+		err = a.Gate.Admit(g)
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	a.Register()
+	httpx.WriteJSON(w, http.StatusOK, struct{}{})
 }
 
 func (a *API) stats(w http.ResponseWriter, r *http.Request) {

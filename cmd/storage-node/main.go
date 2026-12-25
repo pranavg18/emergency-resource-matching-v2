@@ -69,17 +69,12 @@ func run(listen string) error {
 		Metrics: set.Handler(),
 		Syncer:  &node.Syncer{Store: st, Gate: gate, Fence: node.NewFence(), Client: client},
 	}
-	heartbeat := &node.Heartbeat{
-		Config:  cfg,
-		Client:  client,
-		Gate:    gate,
-		Logger:  logger,
-		StoreID: st.ID(),
-		MaxVersion: func() (int64, error) {
-			stats, err := st.Stats()
-			return stats.MaxVersion, err
-		},
+	maxVersion := func() (int64, error) {
+		stats, err := st.Stats()
+		return stats.MaxVersion, err
 	}
+	heartbeat := node.NewHeartbeat(cfg, client, gate, st.ID(), maxVersion, logger)
+	api.Register = heartbeat.Again
 	go heartbeat.Run(ctx)
 	logger.Info(fmt.Sprintf("storage node %s (shard %d) started, data in %s", cfg.NodeID, cfg.Shard, dbPath))
 	return httpx.Serve(ctx, listen, httpx.Wrap(api.Routes(), logger, node.QuietPaths, set.ObserveHTTP), logger)
