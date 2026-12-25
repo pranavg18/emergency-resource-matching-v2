@@ -170,6 +170,52 @@ docker run --rm --mount "type=bind,source=.,target=/src" -w /src -e CGO_ENABLED=
 docker run --rm --mount "type=bind,source=.,target=/app,readonly" -w /app python:3.12-slim sh -c "pip install -r requirements-dev.txt && PYTHONDONTWRITEBYTECODE=1 python -m pytest tests -q -p no:cacheprovider"
 ```
 
+### Consistency while things fail
+
+Two programs let clients use the system for a while, and meanwhile kill and freeze
+processes, empty disks and cut network connections. They need Linux or macOS, and
+touch only processes and folders of their own.
+
+```bash
+go run ./tests/consistency
+go run ./tests/consistency -matching -python .venv/bin/python
+```
+
+**The first one checks the storage.** It records every call with its start, its end and
+its answer. Then the [porcupine](https://github.com/anishathalye/porcupine) library
+searches for an order of the calls in which one correct store, doing one thing at a
+time, would have given exactly these answers (*linearizability*). If there is none, the
+program shows the calls that contradict each other:
+
+```text
+version 56 was read before, but this answer is from version 55
+      1.945 to 1.958    client 9   via c1  put {"status":"CLOSED","by":"9-120"} -> done, version 55
+      1.991 to ?        client 4   via c2  put {"status":"OPEN","by":"4-117"} -> no answer, but it made version 56
+      2.089 to 2.091    client 3   via c0  list -> version 56, {"status":"OPEN","by":"4-117"}
+=>    2.102 to 2.834    client 0   via c0  list status CLOSED -> version 55, {"status":"CLOSED","by":"9-120"}
+```
+
+A write without an answer may or may not have happened. With dozens of them, trying
+every combination would take forever, but every write makes one numbered version, and
+that settles nearly all of them. Judging 15,000 answers takes some 20 ms.
+
+**The second one runs the real services** on the same failing storage, and delivers their
+messages several times or not at all. No unit may be given out twice or lost, nobody who
+was told of a match may lose it again, and in the end nobody may wait beside a free unit.
+
+Does it find mistakes? In runs of 30 seconds with all kinds of failures:
+
+| Version | Runs with a wrong answer |
+|---|---|
+| Before #8: a restarted coordinator forgot which nodes were up to date | 4 of 4 |
+| Before #9: a node with an empty disk could lead | 4 of 4 |
+| Before #16: three rare crashes, found with the first draft of this program | 3 of 4 |
+| Now | 0 of 20 |
+
+This shows that nothing went wrong in these runs, not that nothing can. CI runs both
+programs for a minute, each time with other random choices, and keeps the recording if
+something is wrong.
+
 ## Kubernetes
 
 Requires Docker, Minikube, kubectl, Python and bash (Git Bash on Windows). From
