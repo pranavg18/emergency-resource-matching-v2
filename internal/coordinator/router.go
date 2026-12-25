@@ -22,21 +22,24 @@ import (
 type Router struct {
 	Metrics *Metrics // may be nil
 	// Confirm returns nil if this coordinator still led when it was called. No
-	// read is answered without it. Writes need none: the storage nodes refuse
-	// those of a coordinator that has been replaced.
+	// read is answered without it, and no write refused. A write that is done
+	// needs none: it is on every in-sync node, and they refuse a coordinator
+	// that has been replaced.
 	Confirm func() error
 
 	registry *Registry
 	nodes    *Nodes
 	logger   *slog.Logger
 	locks    []sync.Mutex
+	writes   []progress // by shard, like locks
 	started  time.Time
 }
 
 // NewRouter returns a router with one lock per shard.
 func NewRouter(registry *Registry, nodes *Nodes, logger *slog.Logger) *Router {
 	return &Router{registry: registry, nodes: nodes, logger: logger, started: time.Now(),
-		Confirm: func() error { return nil }, locks: make([]sync.Mutex, registry.ShardCount())}
+		Confirm: func() error { return nil }, locks: make([]sync.Mutex, registry.ShardCount()),
+		writes: make([]progress, registry.ShardCount())}
 }
 
 // settling is how long a new leader lets calls wait for the storage nodes.
@@ -106,6 +109,11 @@ func written(reply nodeReply) (int64, string, error) {
 // lock throughout. The value is forwarded as the same string it arrived as.
 func (rt *Router) Put(ctx context.Context, key, value string, ifVersion *int64) (WriteResult, error) {
 	shard := shardOf(key)
+	result, err := rt.put(ctx, shard, key, value, ifVersion)
+	return result, rt.certain(ctx, shard, err)
+}
+
+func (rt *Router) put(ctx context.Context, shard int, key, value string, ifVersion *int64) (result WriteResult, err error) {
 	body := map[string]any{"value": value}
 	if ifVersion != nil {
 		body["if_version"] = *ifVersion
@@ -114,6 +122,8 @@ func (rt *Router) Put(ctx context.Context, key, value string, ifVersion *int64) 
 	lock := rt.ShardLock(shard)
 	lock.Lock()
 	defer lock.Unlock()
+	end := rt.writes[shard].begin(key)
+	defer func() { end(err) }()
 	reply, writer, err := rt.onPrimaryLocked(ctx, shard, http.MethodPut, "/internal/data/"+key, nil, body)
 	if err != nil {
 		return WriteResult{}, err
@@ -131,6 +141,11 @@ func (rt *Router) Put(ctx context.Context, key, value string, ifVersion *int64) 
 // Delete leaves a tombstone on the primary, then on every replica.
 func (rt *Router) Delete(ctx context.Context, key string, ifVersion *int64) (DeleteResult, error) {
 	shard := shardOf(key)
+	result, err := rt.delete(ctx, shard, key, ifVersion)
+	return result, rt.certain(ctx, shard, err)
+}
+
+func (rt *Router) delete(ctx context.Context, shard int, key string, ifVersion *int64) (result DeleteResult, err error) {
 	var query url.Values
 	if ifVersion != nil {
 		query = url.Values{"if_version": {strconv.FormatInt(*ifVersion, 10)}}
@@ -139,6 +154,8 @@ func (rt *Router) Delete(ctx context.Context, key string, ifVersion *int64) (Del
 	lock := rt.ShardLock(shard)
 	lock.Lock()
 	defer lock.Unlock()
+	end := rt.writes[shard].begin(key)
+	defer func() { end(err) }()
 	reply, writer, err := rt.onPrimaryLocked(ctx, shard, http.MethodDelete, "/internal/data/"+key, query, nil)
 	if err != nil {
 		return DeleteResult{}, err
@@ -256,17 +273,20 @@ func (rt *Router) readFailed(shard int, node NodeInfo, err error) {
 // Get reads from the primary, then the in-sync replicas. The node's envelope
 // is returned byte for byte.
 func (rt *Router) Get(ctx context.Context, key string) (json.RawMessage, error) {
-	confirmed := rt.confirm()
-	envelope, err := rt.get(ctx, key)
-	if err := confirmed(); err != nil {
-		return nil, err
-	}
-	return envelope, err
-}
-
-func (rt *Router) get(ctx context.Context, key string) (json.RawMessage, error) {
 	shard := shardOf(key)
 	rt.settle(shard)
+	var envelope json.RawMessage
+	err := rt.lasting(ctx, shard, func(written string) bool { return written == key }, func() (err error) {
+		envelope, err = rt.get(ctx, shard, key)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return envelope, nil
+}
+
+func (rt *Router) get(ctx context.Context, shard int, key string) (json.RawMessage, error) {
 	for _, node := range rt.registry.Readable(shard) {
 		reply, err := rt.nodes.call(ctx, http.MethodGet, node, "/internal/data/"+key, nil, nil, NodeCallTimeout)
 		if errors.Is(err, errReplaced) {

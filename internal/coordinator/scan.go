@@ -47,7 +47,7 @@ type part struct {
 // parallel and fails as a whole (503) if any shard cannot answer, rather than
 // return a silently partial list.
 func (rt *Router) Scan(ctx context.Context, q scan.Query) (ScanResult, error) {
-	started, confirmed := time.Now(), rt.confirm()
+	started := time.Now()
 	parts := make([]part, rt.registry.ShardCount())
 	errs := make([]error, len(parts))
 	var wg sync.WaitGroup
@@ -55,9 +55,6 @@ func (rt *Router) Scan(ctx context.Context, q scan.Query) (ScanResult, error) {
 		wg.Go(func() { parts[shard], errs[shard] = rt.scanShard(ctx, shard, q) })
 	}
 	wg.Wait()
-	if err := confirmed(); err != nil {
-		return ScanResult{}, err
-	}
 	var records []record
 	var total int64
 	read, next := 0, ""
@@ -116,7 +113,11 @@ func (rt *Router) scanShard(ctx context.Context, shard int, q scan.Query) (part,
 	}
 	var all part
 	for {
-		p, err := rt.scanPage(ctx, shard, ask)
+		var p part
+		err := rt.lasting(ctx, shard, func(written string) bool { return strings.HasPrefix(written, q.Prefix) }, func() (err error) {
+			p, err = rt.scanPage(ctx, shard, ask)
+			return err
+		})
 		if err != nil {
 			return part{}, err
 		}
