@@ -7,6 +7,7 @@ import pika
 from common.config import Settings
 from common.core import APIError, Conflict, correlation, log
 from common.messaging import connection, publish, topology
+from common.metrics import TASK_SECONDS
 
 
 class Worker:
@@ -107,7 +108,8 @@ class Worker:
     def sweeper(self):
         while not self.stop.is_set():
             try:
-                self.matcher.sweep(publish)
+                with TASK_SECONDS.labels("sweep").time():
+                    self.matcher.sweep(publish)
             except Exception as exc:
                 log("sweep_failed", error=type(exc).__name__)
             self.wake.set()
@@ -119,7 +121,8 @@ class Worker:
                 continue  # A signal only sets stop, so look at it every second.
             self.wake.clear()  # Before the pass: a change during it needs another one.
             try:
-                self.matcher.rematch(self.stop.is_set)
+                with TASK_SECONDS.labels("rematch").time():
+                    self.matcher.rematch(self.stop.is_set)
             except Exception as exc:
                 log("rematch_failed", error=type(exc).__name__)
             self.stop.wait(1)  # Changes that come in a burst share the next pass.
