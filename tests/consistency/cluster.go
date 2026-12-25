@@ -32,6 +32,7 @@ type Process struct {
 	Dir  string // its disk, if it has one
 	Port string
 
+	root    string // where it runs, if not here
 	args    []string
 	env     []string
 	logs    *os.File
@@ -44,6 +45,7 @@ type Process struct {
 
 func (p *Process) Start() error {
 	p.cmd = exec.Command(p.args[0], p.args[1:]...)
+	p.cmd.Dir = p.root
 	p.cmd.Env, p.cmd.Stdout, p.cmd.Stderr = p.env, p.logs, p.logs
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // signals reach its children too
 	if err := p.cmd.Start(); err != nil {
@@ -116,7 +118,7 @@ func startCluster(ctx context.Context, bin, dir string, coordinators int) (*Clus
 	for shard := range 3 {
 		for _, copy := range "ab" {
 			name, port := fmt.Sprintf("s%d-%c", shard, copy), freePort()
-			node, err := c.add(name, port, []string{filepath.Join(bin, "storage-node"), "-listen", "127.0.0.1:" + port},
+			node, err := c.add(name, port, "", []string{filepath.Join(bin, "storage-node"), "-listen", "127.0.0.1:" + port},
 				"NODE_ID="+name, "SHARD_ID="+itoa(shard), "NODE_URL=http://"+everywhere+port, "COORDINATOR_URL="+c.ServiceURL())
 			if err != nil {
 				return c, err
@@ -151,7 +153,7 @@ func (c *Cluster) startCoordinators(ctx context.Context, count int) error {
 			}
 			env = append(env, "COORDINATOR_NAME="+self.name, "COORDINATOR_PEERS="+strings.Join(peers, ","))
 		}
-		p, err := c.add(self.name, self.http, []string{filepath.Join(c.bin, "coordinator"), "-listen", "127.0.0.1:" + self.http}, env...)
+		p, err := c.add(self.name, self.http, "", []string{filepath.Join(c.bin, "coordinator"), "-listen", "127.0.0.1:" + self.http}, env...)
 		if err != nil {
 			return err
 		}
@@ -176,8 +178,8 @@ func (c *Cluster) startCoordinators(ctx context.Context, count int) error {
 func (c *Cluster) ServiceURL() string { return "http://" + everywhere + c.net.servicePort }
 
 // add starts a process whose calls go through the network.
-func (c *Cluster) add(name, port string, args []string, env ...string) (*Process, error) {
-	p := &Process{Name: name, Port: port, Dir: filepath.Join(c.dir, name), args: args}
+func (c *Cluster) add(name, port, root string, args []string, env ...string) (*Process, error) {
+	p := &Process{Name: name, Port: port, Dir: filepath.Join(c.dir, name), root: root, args: args}
 	c.mu.Lock()
 	c.all = append(c.all, p)
 	c.mu.Unlock()
@@ -197,11 +199,16 @@ func (c *Cluster) add(name, port string, args []string, env ...string) (*Process
 	return p, p.Start()
 }
 
-// Close ends every process.
-func (c *Cluster) Close() {
+// Processes are all that were started.
+func (c *Cluster) Processes() []*Process {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, p := range c.all {
+	return slices.Clone(c.all)
+}
+
+// Close ends every process.
+func (c *Cluster) Close() {
+	for _, p := range c.Processes() {
 		if p.cmd != nil && p.cmd.Process != nil {
 			p.Thaw()
 			p.Down(syscall.SIGKILL)
@@ -215,9 +222,7 @@ func (c *Cluster) Close() {
 
 // Crashed lists the processes that ended although nobody ended them.
 func (c *Cluster) Crashed() (names []string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, p := range c.all {
+	for _, p := range c.Processes() {
 		if p.wanted.Load() && !p.running.Load() {
 			names = append(names, p.Name)
 		}
@@ -407,9 +412,7 @@ func (c *Cluster) Primary(shard int) *Process {
 }
 
 func (c *Cluster) find(name string) *Process {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, p := range c.all {
+	for _, p := range c.Processes() {
 		if p.Name == name {
 			return p
 		}

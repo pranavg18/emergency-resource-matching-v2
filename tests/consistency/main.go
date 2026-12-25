@@ -8,7 +8,11 @@
 // correct store, which does one thing at a time, could have given all the
 // answers (this is called linearizability).
 //
+// With -matching, the project's services run on that storage instead, and it
+// checks what they promise: see Matching.
+//
 //	go run ./tests/consistency                       # 30 seconds
+//	go run ./tests/consistency -matching             # needs the packages in requirements.txt
 //	go run ./tests/consistency -seconds 300 -seed 7  # longer, with the same choices as another run
 //	go run ./tests/consistency -judge calls.jsonl    # judge a recording again
 //
@@ -42,6 +46,9 @@ type options struct {
 	lists        bool
 	bin          string
 	out          string
+	matching     bool
+	python       string
+	services     string
 	keep         bool
 	limit        time.Duration
 }
@@ -57,6 +64,9 @@ func main() {
 	flag.StringVar(&o.out, "out", "artifacts/consistency", "where to keep the recording and the logs of a run with a problem")
 	flag.BoolVar(&o.keep, "keep", false, "keep them also without a problem")
 	flag.DurationVar(&o.limit, "limit", 30*time.Second, "how long to search for an order of the calls about one record")
+	flag.BoolVar(&o.matching, "matching", false, "check the matching of requests and resources instead of the storage")
+	flag.StringVar(&o.python, "python", "python3", "with -matching: the interpreter for the services")
+	flag.StringVar(&o.services, "services", ".", "with -matching: the repository to run the services from")
 	recording := flag.String("judge", "", "judge this recording instead of a run")
 	flag.Parse()
 	if flag.NArg() > 0 {
@@ -94,7 +104,7 @@ func fail(err error) {
 
 // run returns whether everything was right, and an error if it cannot tell.
 func run(ctx context.Context, o options) (good bool, err error) {
-	chosen, err := choose(o.faults)
+	chosen, err := choose(o.faults, o.matching)
 	if err != nil {
 		return false, err
 	}
@@ -107,7 +117,11 @@ func run(ctx context.Context, o options) (good bool, err error) {
 			_ = os.RemoveAll(dir)
 			return
 		}
-		kept := filepath.Join(o.out, fmt.Sprintf("seed-%d", o.seed))
+		what := "storage"
+		if o.matching {
+			what = "matching"
+		}
+		kept := filepath.Join(o.out, fmt.Sprintf("%s-%d", what, o.seed))
 		if e := keep(dir, kept); e != nil {
 			err = errors.Join(err, e)
 		} else {
@@ -135,6 +149,12 @@ func run(ctx context.Context, o options) (good bool, err error) {
 		return false, err
 	}
 	defer diary.Close()
+	var m *Matching
+	if o.matching {
+		if m, err = startMatching(ctx, c, o.python, o.services); err != nil {
+			return false, fmt.Errorf("starting the services: %w", err)
+		}
+	}
 	w := newWorkload(c, rnd, o.lists)
 	note := func(format string, args ...any) {
 		fmt.Fprintf(io.MultiWriter(os.Stdout, diary), "%8.3f  %s\n", time.Since(w.history.began).Seconds(), fmt.Sprintf(format, args...))
@@ -142,28 +162,46 @@ func run(ctx context.Context, o options) (good bool, err error) {
 	working, cancel := context.WithTimeout(ctx, time.Duration(o.seconds*float64(time.Second)))
 	defer cancel()
 	stopped := make(chan struct{})
-	go func() { w.Run(working, o.seed); close(stopped) }()
-	injector := &Injector{c: c, rnd: rnd, ctx: working, note: note}
+	go func() {
+		defer close(stopped)
+		if m != nil {
+			m.Run(working, o.seed)
+		} else {
+			w.Run(working, o.seed)
+		}
+	}()
+	injector := &Injector{c: c, m: m, rnd: rnd, ctx: working, note: note}
 	happened, wrong := injector.Run(chosen)
 	<-stopped
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
+	fmt.Printf("Failures: %s\n", counted(happened))
 	if wrong == nil {
 		if wrong = c.await(ctx, time.Minute, c.Whole); wrong != nil {
 			wrong = fmt.Errorf("a minute after the last failure, not every copy is back: %w", wrong)
-		} else {
-			wrong = w.Finish()
 		}
 	}
-	if err := save(filepath.Join(dir, "calls.jsonl"), w.history.ops); err != nil {
+	switch {
+	case wrong != nil:
+		good = false
+	case m != nil:
+		good, err = m.verdict(ctx, dir)
+	default:
+		wrong = w.Finish()
+	}
+	if err != nil {
 		return false, err
 	}
-	fmt.Printf("Failures: %s\n", counted(happened))
-	good = report(os.Stdout, w.history.ops, o.limit, dir)
-	if text := w.unexpected(); text != "" {
-		fmt.Println("WRONG:", text)
-		good = false
+	if m == nil {
+		if err := save(filepath.Join(dir, "calls.jsonl"), w.history.ops); err != nil {
+			return false, err
+		}
+		good = report(os.Stdout, w.history.ops, o.limit, dir)
+		if text := w.unexpected(); text != "" {
+			fmt.Println("WRONG:", text)
+			good = false
+		}
 	}
 	if wrong != nil {
 		fmt.Println("WRONG:", wrong)
@@ -175,17 +213,21 @@ func run(ctx context.Context, o options) (good bool, err error) {
 	return good, nil
 }
 
-func choose(names string) ([]fault, error) {
+func choose(names string, matching bool) ([]fault, error) {
+	all := faults
+	if matching { // twice, so that they make up a third
+		all = slices.Concat(faults, matcherFaults, matcherFaults)
+	}
 	if names == "all" {
-		return faults, nil
+		return all, nil
 	}
 	var chosen []fault
 	for _, name := range strings.Split(names, ",") {
-		i := slices.IndexFunc(faults, func(f fault) bool { return f.name == name })
+		i := slices.IndexFunc(all, func(f fault) bool { return f.name == name })
 		if i < 0 {
-			return nil, fmt.Errorf("no failure is called %q; there are %s", name, strings.Join(faultNames(), ", "))
+			return nil, fmt.Errorf("there is no failure %q here", name)
 		}
-		chosen = append(chosen, faults[i])
+		chosen = append(chosen, all[i])
 	}
 	return chosen, nil
 }
@@ -222,8 +264,12 @@ func report(out io.Writer, ops []Op, limit time.Duration, dir string) (good bool
 		case porcupine.Illegal:
 			good = false
 			fmt.Fprintf(out, "WRONG: %s: %s\n", f.Key, f.Why)
-			for _, op := range f.Around {
-				fmt.Fprintln(out, "  ", op)
+			for i, op := range f.Around {
+				mark := "  "
+				if i == len(f.Around)-1 {
+					mark = "=>"
+				}
+				fmt.Fprintln(out, mark, op)
 			}
 			path := filepath.Join(dir, strings.ReplaceAll(f.Key, ":", "-")+".html")
 			if err := porcupine.VisualizePath(model, f.info, path); err != nil {

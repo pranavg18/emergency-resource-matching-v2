@@ -15,6 +15,7 @@ import (
 // Injector lets one thing after another go wrong.
 type Injector struct {
 	c    *Cluster
+	m    *Matching // nil if only the storage is checked
 	rnd  *rand.Rand
 	ctx  context.Context
 	note func(format string, args ...any)
@@ -25,6 +26,39 @@ type Injector struct {
 type fault struct {
 	name string
 	run  func(*Injector) bool
+}
+
+// matcherFaults need the matchers.
+var matcherFaults = []fault{
+	{"matcher-killed", func(j *Injector) bool {
+		p := j.matcher()
+		j.say("%s is killed", p.Name)
+		p.Down(syscall.SIGKILL)
+		j.wait(0, 1500)
+		return true
+	}},
+	{"matcher-stopped", func(j *Injector) bool {
+		p := j.matcher()
+		j.say("%s shuts down", p.Name)
+		p.Down(syscall.SIGTERM)
+		return true
+	}},
+	{"matcher-frozen", func(j *Injector) bool {
+		p := j.matcher()
+		j.say("%s freezes, and goes on later as if nothing had happened", p.Name)
+		p.Freeze()
+		j.wait(500, 5000)
+		return true
+	}},
+	{"matcher-cut-off", func(j *Injector) bool {
+		p := j.matcher()
+		j.say("%s cannot reach the storage", p.Name)
+		for _, x := range j.c.Coordinators {
+			j.c.net.Cut(p.Name, x.Name)
+		}
+		j.wait(100, 4000)
+		return true
+	}},
 }
 
 // faults must not lose the last copy of anything, since then the cluster is
@@ -200,7 +234,7 @@ var faults = []fault{
 }
 
 func faultNames() (names []string) {
-	for _, f := range faults {
+	for _, f := range slices.Concat(faults, matcherFaults) {
 		names = append(names, f.name)
 	}
 	return names
@@ -236,7 +270,7 @@ func (j *Injector) say(format string, args ...any) { j.note(format, args...) }
 
 func (j *Injector) repair() error {
 	j.c.net.Heal()
-	for _, p := range slices.Concat(j.c.Coordinators, j.c.Nodes) {
+	for _, p := range j.c.Processes() {
 		if p.frozen.Load() {
 			p.Thaw()
 		}
@@ -256,6 +290,8 @@ func (j *Injector) wait(low, high int) {
 }
 
 func (j *Injector) whole() bool { return j.c.await(j.ctx, 6*time.Second, j.c.Whole) == nil }
+
+func (j *Injector) matcher() *Process { return j.m.Matchers[j.rnd.IntN(len(j.m.Matchers))] }
 
 func (j *Injector) node() *Process { return j.c.Nodes[j.rnd.IntN(len(j.c.Nodes))] }
 
