@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/scan"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/store"
 )
 
@@ -287,19 +289,32 @@ func (a *API) putReplica(w http.ResponseWriter, r *http.Request) {
 	}{key, version, applied})
 }
 
+// scanData serves the lookups a coordinator passes on. The status comes from
+// an index; the type is checked record by record, so a page can hold fewer
+// records than its limit, even none, and still have a next.
 func (a *API) scanData(w http.ResponseWriter, r *http.Request) {
-	q := httpx.Query(r)
-	prefix := q.Get("prefix")
-	if !q.Has("prefix") || !contract.ValidPrefix(prefix) {
-		fail(w, r, httpx.Invalid("prefix must be one of %s", strings.Join(contract.ScanPrefixes, ", ")))
-		return
-	}
-	records, err := a.Store.Scan(prefix)
+	q, err := scan.Parse(r)
 	if err != nil {
 		fail(w, r, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"count": len(records), "records": records})
+	reply := map[string]any{}
+	var records []store.Record
+	if q.Newest > 0 {
+		records, reply["total"], err = a.Store.Newest(q.Prefix, q.Status, q.Newest)
+	} else {
+		var next string
+		if records, next, err = a.Store.Scan(q.Prefix, q.Status, q.After, q.Limit); next != "" {
+			reply["next"] = next
+		}
+		records = slices.DeleteFunc(records, func(rec store.Record) bool { return !q.Matches(rec.Value) })
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	reply["count"], reply["records"] = len(records), records
+	httpx.WriteJSON(w, http.StatusOK, reply)
 }
 
 func (a *API) syncDigest(w http.ResponseWriter, r *http.Request) {

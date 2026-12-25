@@ -1,10 +1,16 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
+
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/scan"
 )
 
 const key = "request:11111111-1111-4111-8111-111111111111"
@@ -79,7 +85,7 @@ func TestDeleteLeavesATombstoneInTheDigest(t *testing.T) {
 	if digest[key] != (DigestEntry{2, want}) {
 		t.Fatalf("digest = %+v", digest[key])
 	}
-	if records, _ := s.Scan("request:"); len(records) != 0 {
+	if records, _, _ := s.Scan("request:", "", "", 0); len(records) != 0 {
 		t.Fatalf("scan returned a tombstone: %+v", records)
 	}
 }
@@ -125,5 +131,214 @@ func TestAFileWithoutAnIDGetsOneAndKeepsItsRows(t *testing.T) {
 	defer s.Close()
 	if rec, err := s.Get(key); err != nil || rec == nil || rec.Value != "{}" || s.ID() == "" {
 		t.Fatalf("row = %+v, %v; id = %q", rec, err, s.ID())
+	}
+}
+
+func keyOf(i int) string { return fmt.Sprintf("request:00000000-0000-4000-8000-%012d", i) }
+
+func found(t *testing.T, s *Store, status string) []string {
+	t.Helper()
+	records, _, err := s.Scan("request:", status, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{}
+	for _, r := range records {
+		keys = append(keys, r.Key)
+	}
+	return keys
+}
+
+// Any text can be stored, and SQLite must find every record that the filter,
+// which checks the results again, would keep. It also finds valid JSON followed
+// by a NUL, which the filter drops.
+func TestALookupAgreesWithTheFilter(t *testing.T) {
+	s := open(t)
+	pending := scan.Query{Status: "PENDING"}
+	want := []string{}
+	for i, value := range []string{
+		`{"status":"PENDING"}`,
+		` { "a" : [1, {"status":"X"}], "status" : "PENDING" } `,
+		`{"st\u0061tus":"PEND\u0049NG"}`,
+		`{"status":"PENDING","note":"🌊\ud83c\udf0a"}`,
+		`{"status":"PENDING","n":` + strings.Repeat("[", 900) + strings.Repeat("]", 900) + `}`,
+		`{"STATUS":"PENDING"}`, `{"status":"pending"}`, `{"status":"PENDING "}`, `{"status":"PENDING\u0000"}`,
+		`{"status":["PENDING"]}`, `{"status":{"status":"PENDING"}}`, `{"a":{"status":"PENDING"}}`,
+		`{"status":null}`, `{"status":1}`, `{"status":true}`, `{"status":""}`, `{}`,
+		`"PENDING"`, `["status","PENDING"]`, `null`, `7`, `status`, `PENDING`, ` `, "\x00",
+		`{"status":"PENDING"`, `{"status":"PENDING"}}`, `{"status":"PENDING"} x`, `{'status':'PENDING'}`, `{status:"PENDING"}`,
+		`{"status":"PENDING",}`, `{"status":"PENDING","n":NaN}`, `{"status":"PENDING","n":01}`, `{"status":"PENDING"/**/}`,
+		"{\"status\":\"PENDING\",\"n\":\"\n\"}", "{\"status\":\"PENDING\"}\x00", "\ufeff{\"status\":\"PENDING\"}",
+		strings.Repeat("[", 5000), strings.Repeat("[", 5000) + strings.Repeat("]", 5000),
+	} {
+		if _, err := s.Put(keyOf(i), value, nil); err != nil {
+			t.Fatalf("Put(%.60q) = %v", value, err)
+		}
+		if pending.Matches(value) {
+			want = append(want, keyOf(i))
+		}
+		got, err := s.Get(keyOf(i))
+		if err != nil || got.Value != value {
+			t.Fatalf("Get = %.60q, %v; want %.60q", got.Value, err, value)
+		}
+	}
+	records, _, err := s.Scan("request:", "PENDING", "", 0)
+	if err != nil || len(want) != 5 {
+		t.Fatalf("%v; the filter keeps %v", err, want)
+	}
+	got := []string{}
+	for _, r := range records {
+		if pending.Matches(r.Value) {
+			got = append(got, r.Key)
+		} else if !strings.HasSuffix(r.Value, "\x00") {
+			t.Errorf("found %q", r.Value)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("found %v, want %v", got, want)
+	}
+}
+
+func TestLookupsFollowEveryKindOfWrite(t *testing.T) {
+	s := open(t)
+	value := func(status string) string { return `{"status":"` + status + `"}` }
+	row := func(version int64, status string, deleted bool) Record {
+		r := Record{Key: key, Version: version, Deleted: deleted, UpdatedAt: "2026-01-01T00:00:00.000Z"}
+		if !deleted {
+			r.Value = value(status)
+		}
+		return r
+	}
+	for _, step := range []struct {
+		name  string
+		write func() error
+		now   string
+	}{
+		{"put", func() error { _, err := s.Put(key, value("A"), nil); return err }, "A"},
+		{"put again", func() error { _, err := s.Put(key, value("B"), nil); return err }, "B"},
+		{"delete", func() error { _, err := s.Delete(key, nil); return err }, ""},
+		{"replica", func() error { _, _, err := s.ApplyReplica(row(9, "C", false)); return err }, "C"},
+		{"replica tombstone", func() error { _, _, err := s.ApplyReplica(row(10, "", true)); return err }, ""},
+		{"sync", func() error { _, err := s.Overwrite(row(3, "D", false), true); return err }, "D"},
+		{"remove", func() error { return s.Remove(key) }, ""},
+	} {
+		if err := step.write(); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		for _, status := range []string{"A", "B", "C", "D"} {
+			got := found(t, s, status)
+			newest, total, err := s.Newest("request:", status, 5)
+			if want := status == step.now; err != nil || (len(got) == 1) != want || (len(newest) == 1) != want || (total == 1) != want {
+				t.Errorf("after %s, %s: scan %v, newest %v of %d, %v", step.name, status, got, newest, total, err)
+			}
+		}
+	}
+}
+
+func TestPagesCoverEveryRecordOnce(t *testing.T) {
+	s := open(t)
+	statuses := []string{"A", "A", "B"}
+	for i := range 40 {
+		value := `{"status":"` + statuses[i%3] + `"}`
+		if i%10 == 0 {
+			value += strings.Repeat(" ", maxPageBytes) // ends its page
+		}
+		if _, err := s.Put(keyOf(i), value, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Put("resource:00000000-0000-4000-8000-000000000000", `{"status":"A"}`, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"", "A", "B", "none"} {
+		want := found(t, s, status)
+		for _, limit := range []int{1, 7, 40, 100} {
+			got, after, pages := []string{}, "", 0
+			for {
+				records, next, err := s.Scan("request:", status, after, limit)
+				if err != nil || len(records) > limit {
+					t.Fatalf("page of %d, %v", len(records), err)
+				}
+				for _, r := range records {
+					got = append(got, r.Key)
+				}
+				if pages++; next == "" {
+					break
+				}
+				after = next
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("status %q in pages of %d: %v, want %v", status, limit, got, want)
+			}
+			if status == "" && limit == 100 && pages != 5 {
+				t.Errorf("%d pages, want one ended by each of the 4 large values and the rest", pages)
+			}
+		}
+	}
+}
+
+func TestNewestIsByTheTimeOfTheLastWrite(t *testing.T) {
+	s := open(t)
+	for i, at := range []int{3, 1, 4, 0, 2} {
+		s.now = func() string { return fmt.Sprintf("2026-01-01T00:00:0%d.000Z", at) }
+		if _, err := s.Put(keyOf(i), `{"status":"DONE"}`, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	records, total, err := s.Newest("request:", "DONE", 3)
+	if err != nil || total != 5 || len(records) != 3 ||
+		records[0].Key != keyOf(2) || records[1].Key != keyOf(0) || records[2].Key != keyOf(4) {
+		t.Errorf("Newest = %+v of %d, %v", records, total, err)
+	}
+}
+
+// Without the right index these still give the right answer, only slowly.
+func TestLookupsReadOnlyWhatTheyReturn(t *testing.T) {
+	s := open(t)
+	for _, query := range []string{
+		columns + byStatusKey + " AND key > ? AND key < ? ORDER BY key LIMIT ?",
+		columns + byStatusTime + " AND key > ? AND key < ? ORDER BY updated_at DESC LIMIT ?",
+	} {
+		rows, err := s.db.Query("EXPLAIN QUERY PLAN "+query, "A", "request:", "request;", 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, parent, unused int
+			var step string
+			if err := rows.Scan(&id, &parent, &unused, &step); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(step, "SEARCH kv USING INDEX kv_status_") {
+				t.Errorf("%s\n%s", query, step)
+			}
+		}
+	}
+}
+
+func TestAFileFromBeforeTheIndexesGetsThem(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		"CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL, " +
+			"deleted INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)",
+		"INSERT INTO kv VALUES ('" + keyOf(1) + "', '{\"status\":\"A\"}', 1, 0, ''), ('" + keyOf(2) + "', 'not JSON', 1, 0, '')",
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := found(t, s, "A"); !slices.Equal(got, []string{keyOf(1)}) {
+		t.Errorf("found %v", got)
 	}
 }

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import time
 
 import pytest
 import requests
@@ -333,6 +334,50 @@ def test_scan_of_empty_store(node):
 @pytest.mark.parametrize("params", [{}, {"prefix": "order:"}, {"prefix": "req"}, {"prefix": ""}])
 def test_scan_needs_a_known_prefix(node, params):
     assert requests.get(f"{node.url}/internal/data", params=params, timeout=2).status_code == 400
+
+
+def lookup(node, **params):
+    return requests.get(f"{node.url}/internal/data", params={"prefix": "request:", **params}, timeout=2)
+
+
+def test_scan_by_status_type_and_page(node):
+    keys = [f"request:{n}0000000-0000-4000-8000-000000000000" for n in range(6)]
+    for n, key in enumerate(keys):
+        put(node, key, json.dumps({"status": "DONE" if n % 2 else "OPEN", "type": "food" if n == 4 else "water"}))
+    put(node, RESOURCE_KEY, '{"status":"OPEN"}')
+
+    def found(**params):
+        body = lookup(node, **params).json()
+        assert body["count"] == len(body["records"])
+        return [record["key"] for record in body["records"]], body.get("next")
+
+    assert found(status="OPEN") == ([keys[0], keys[2], keys[4]], None)
+    assert found(status="OPEN", type="food") == ([keys[4]], None)
+    assert found(limit=4) == (keys[:4], keys[3])
+    assert found(limit=4, after=keys[3]) == (keys[4:], None)
+    assert found(status="DONE", limit=2) == ([keys[1], keys[3]], keys[3])
+    # A page may hold nothing and still not be the last one.
+    assert found(type="food", limit=3) == ([], keys[2])
+
+
+def test_newest_returns_the_last_written_first(node):
+    keys = [f"request:{n}0000000-0000-4000-8000-000000000000" for n in range(4)]
+    for key in keys:
+        put(node, key, '{"status":"DONE"}')
+        time.sleep(.005)  # updated_at has milliseconds
+    put(node, keys[1], '{"status":"DONE","again":true}')
+    body = lookup(node, status="DONE", newest=2).json()
+    assert [record["key"] for record in body["records"]] == [keys[1], keys[3]]
+    assert (body["count"], body["total"]) == (2, 4)
+    assert "next" not in body
+
+
+@pytest.mark.parametrize("params", [
+    {"status": ""}, {"type": ""}, {"limit": 0}, {"limit": 5001}, {"limit": "x"}, {"after": "request:"},
+    {"after": RESOURCE_KEY}, {"newest": 5}, {"newest": 0, "status": "A"}, {"newest": 5, "status": "A", "limit": 5},
+])
+def test_scan_refuses_bad_lookups(node, params):
+    assert lookup(node, **params).status_code == 400
 
 
 def test_stats(start_storage_node):
