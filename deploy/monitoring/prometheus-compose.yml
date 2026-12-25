@@ -1,0 +1,24 @@
+# Docker Compose: Docker's DNS lists the address of every container of a service.
+global:
+  scrape_interval: 5s  # a failover takes about 6 s; the default minute would miss it
+scrape_configs:
+  - job_name: services
+    dns_sd_configs:
+      - {names: [request-service, resource-service, matching-service, coordinator], type: A, port: 8000, refresh_interval: 10s}
+    relabel_configs:
+      - {source_labels: [__meta_dns_name], target_label: service}
+  - job_name: storage
+    dns_sd_configs:
+      - names: [storage-s0-a, storage-s0-b, storage-s1-a, storage-s1-b, storage-s2-a, storage-s2-b]
+        type: A
+        port: 8080
+        refresh_interval: 10s
+    relabel_configs:
+      - {source_labels: [__meta_dns_name], target_label: instance}
+      - {target_label: service, replacement: storage-node}
+  - job_name: rabbitmq
+    metrics_path: /metrics/detailed
+    params: {family: [queue_coarse_metrics, queue_consumer_count]}
+    static_configs:
+      - targets: [rabbitmq:15692]
+        labels: {service: rabbitmq}

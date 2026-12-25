@@ -355,6 +355,73 @@
         "timeout": "3s",
         "retries": 12
       }
+    },
+    "prometheus": {
+      "profiles": [
+        "monitoring"
+      ],
+      "image": "prom/prometheus:v3.17.0",
+      "command": [
+        "--config.file=/etc/prometheus/prometheus.yml",
+        "--storage.tsdb.path=/prometheus",
+        "--storage.tsdb.retention.time=7d",
+        "--storage.tsdb.retention.size=1GB"
+      ],
+      "ports": [
+        "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+      ],
+      "volumes": [
+        "./deploy/monitoring/prometheus-compose.yml:/etc/prometheus/prometheus.yml:ro",
+        "prometheus-data:/prometheus"
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "wget",
+          "-q",
+          "-O",
+          "/dev/null",
+          "http://127.0.0.1:9090/-/ready"
+        ],
+        "interval": "5s",
+        "timeout": "3s",
+        "retries": 12
+      }
+    },
+    "grafana": {
+      "profiles": [
+        "monitoring"
+      ],
+      "image": "grafana/grafana:13.4.1",
+      "env_file": [
+        "./deploy/monitoring/grafana/grafana.env"
+      ],
+      "ports": [
+        "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+      ],
+      "volumes": [
+        "./deploy/monitoring/grafana/datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml:ro",
+        "./deploy/monitoring/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro",
+        "./deploy/monitoring/grafana/dashboard.json:/etc/grafana/dashboards/dashboard.json:ro"
+      ],
+      "depends_on": {
+        "prometheus": {
+          "condition": "service_healthy"
+        }
+      },
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "wget",
+          "-q",
+          "-O",
+          "/dev/null",
+          "http://127.0.0.1:3000/api/health"
+        ],
+        "interval": "5s",
+        "timeout": "3s",
+        "retries": 12
+      }
     }
   },
   "volumes": {
@@ -365,6 +432,7 @@
     "storage-s1-a-data": {},
     "storage-s1-b-data": {},
     "storage-s2-a-data": {},
-    "storage-s2-b-data": {}
+    "storage-s2-b-data": {},
+    "prometheus-data": {}
   }
 }

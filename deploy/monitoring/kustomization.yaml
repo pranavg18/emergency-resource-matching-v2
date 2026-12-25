@@ -1,0 +1,24 @@
+# Optional monitoring: kubectl apply -k deploy/monitoring
+#
+# It has its own namespace, so redeploying the application (which restarts
+# everything in `emergency`) leaves it running. No `namespace:` here: Prometheus
+# also needs a Role inside `emergency`, and that field would move it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - prometheus.yaml
+  - grafana.yaml
+configMapGenerator:
+  - name: prometheus-config
+    namespace: monitoring
+    files: [prometheus.yml=prometheus-kubernetes.yml]
+  - name: grafana-provisioning
+    namespace: monitoring
+    files: [grafana/datasource.yml, grafana/dashboards.yml]
+  - name: grafana-dashboards
+    namespace: monitoring
+    files: [grafana/dashboard.json]
+  - name: grafana-settings
+    namespace: monitoring
+    envs: [grafana/grafana.env]
