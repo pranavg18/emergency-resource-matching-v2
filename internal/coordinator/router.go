@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
-	"time"
 
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
@@ -18,9 +17,7 @@ import (
 
 // Router sends each storage operation to the shard that owns its key. Callers
 // never learn a shard number or a node address. A write goes to the shard's
-// primary and then its replicas under the shard's lock; a scan asks every
-// shard in parallel and fails as a whole (503) if any shard cannot answer,
-// rather than return a silently partial list.
+// primary and then its replicas under the shard's lock.
 type Router struct {
 	Metrics *Metrics // may be nil
 
@@ -233,89 +230,4 @@ func (rt *Router) Get(ctx context.Context, key string) (json.RawMessage, error) 
 		return nil, relay(reply)
 	}
 	return nil, unavailable(shard, "no readable node is up")
-}
-
-// ScanResult is the reply to GET /data.
-type ScanResult struct {
-	Count   int               `json:"count"`
-	Records []json.RawMessage `json:"records"`
-}
-
-// Scan asks one readable node of every shard, in parallel, for the live
-// records under prefix, then keeps those that pass filters.
-func (rt *Router) Scan(ctx context.Context, prefix string, filters map[string]string) (ScanResult, error) {
-	started := time.Now()
-	n := rt.registry.ShardCount()
-	results := make([][]json.RawMessage, n)
-	errs := make([]error, n)
-	var wg sync.WaitGroup
-	for shard := 0; shard < n; shard++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			results[shard], errs[shard] = rt.scanShard(ctx, shard, prefix)
-		}()
-	}
-	wg.Wait()
-	result, read := ScanResult{Records: []json.RawMessage{}}, 0
-	for shard := 0; shard < n; shard++ {
-		if errs[shard] != nil {
-			return ScanResult{}, errs[shard]
-		}
-		read += len(results[shard])
-		for _, record := range results[shard] {
-			if matches(record, filters) {
-				result.Records = append(result.Records, record)
-			}
-		}
-	}
-	result.Count = len(result.Records)
-	rt.Metrics.scanned(prefix, read, time.Since(started))
-	return result, nil
-}
-
-func (rt *Router) scanShard(ctx context.Context, shard int, prefix string) ([]json.RawMessage, error) {
-	for _, node := range rt.registry.Readable(shard) {
-		reply, err := callNode(ctx, rt.client, http.MethodGet, node.URL, "/internal/data",
-			url.Values{"prefix": {prefix}}, nil, NodeCallTimeout)
-		if err != nil {
-			rt.readFailed(shard, node, err)
-			continue
-		}
-		var records []json.RawMessage
-		if reply.Status == http.StatusOK && json.Unmarshal(reply.Body["records"], &records) == nil && records != nil {
-			return records, nil
-		}
-	}
-	return nil, unavailable(shard, "no readable node is up")
-}
-
-// matches reports whether a record passes the scan filters: its value must
-// parse as a standard JSON object whose top-level fields are strings equal to
-// the filters. encoding/json refuses NaN and Infinity, as the contract asks.
-func matches(record json.RawMessage, filters map[string]string) bool {
-	if len(filters) == 0 {
-		return true
-	}
-	var envelope struct {
-		Value string `json:"value"`
-	}
-	if json.Unmarshal(record, &envelope) != nil {
-		return false
-	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal([]byte(envelope.Value), &fields) != nil || fields == nil {
-		return false
-	}
-	for name, want := range filters {
-		raw, ok := fields[name]
-		if !ok || len(raw) == 0 || raw[0] != '"' {
-			return false
-		}
-		var got string
-		if json.Unmarshal(raw, &got) != nil || got != want {
-			return false
-		}
-	}
-	return true
 }
