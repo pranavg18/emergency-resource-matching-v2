@@ -6,12 +6,83 @@
         "context": ".",
         "dockerfile": "cmd/coordinator/Dockerfile"
       },
+      "environment": {
+        "COORDINATOR_NAME": "coordinator-1",
+        "COORDINATOR_PEERS": "coordinator-1=coordinator-1:8000:8001,coordinator-2=coordinator-2:8000:8001,coordinator-3=coordinator-3:8000:8001"
+      },
       "ports": [
         "127.0.0.1:${COORDINATOR_PORT:-8008}:8000"
       ],
       "volumes": [
         "coordinator-data:/data"
       ],
+      "networks": {
+        "default": {
+          "aliases": [
+            "coordinator-1"
+          ]
+        }
+      },
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "/coordinator",
+          "healthcheck"
+        ],
+        "interval": "5s",
+        "timeout": "3s",
+        "retries": 12
+      }
+    },
+    "coordinator-2": {
+      "build": {
+        "context": ".",
+        "dockerfile": "cmd/coordinator/Dockerfile"
+      },
+      "environment": {
+        "COORDINATOR_NAME": "coordinator-2",
+        "COORDINATOR_PEERS": "coordinator-1=coordinator-1:8000:8001,coordinator-2=coordinator-2:8000:8001,coordinator-3=coordinator-3:8000:8001"
+      },
+      "volumes": [
+        "coordinator-2-data:/data"
+      ],
+      "networks": {
+        "default": {
+          "aliases": [
+            "coordinator"
+          ]
+        }
+      },
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "/coordinator",
+          "healthcheck"
+        ],
+        "interval": "5s",
+        "timeout": "3s",
+        "retries": 12
+      }
+    },
+    "coordinator-3": {
+      "build": {
+        "context": ".",
+        "dockerfile": "cmd/coordinator/Dockerfile"
+      },
+      "environment": {
+        "COORDINATOR_NAME": "coordinator-3",
+        "COORDINATOR_PEERS": "coordinator-1=coordinator-1:8000:8001,coordinator-2=coordinator-2:8000:8001,coordinator-3=coordinator-3:8000:8001"
+      },
+      "volumes": [
+        "coordinator-3-data:/data"
+      ],
+      "networks": {
+        "default": {
+          "aliases": [
+            "coordinator"
+          ]
+        }
+      },
       "healthcheck": {
         "test": [
           "CMD",
@@ -426,6 +497,8 @@
   },
   "volumes": {
     "coordinator-data": {},
+    "coordinator-2-data": {},
+    "coordinator-3-data": {},
     "rabbitmq-data": {},
     "storage-s0-a-data": {},
     "storage-s0-b-data": {},

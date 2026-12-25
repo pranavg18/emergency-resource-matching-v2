@@ -1,12 +1,37 @@
+# Three coordinators. They elect one leader, which decides which storage node
+# leads each shard, and another takes over if it fails. Two of them must be up.
+apiVersion: v1
+kind: Service
+metadata:
+  name: coordinator
+spec:
+  selector: {app: coordinator}  # any of them: the others pass calls on to the leader
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coordinators
+spec:
+  clusterIP: None  # headless: gives each pod a stable DNS name
+  # They must find each other before any of them can be ready.
+  publishNotReadyAddresses: true
+  selector: {app: coordinator}
+  ports:
+    - {name: http, port: 8000}
+    - {name: raft, port: 8001}
+---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: coordinator
   labels: {app: coordinator}
 spec:
-  replicas: 1  # exactly one: it alone decides which node leads a shard
-  strategy:
-    type: Recreate  # never run two coordinators at once, not even during a rollout
+  serviceName: coordinators
+  replicas: 3
+  podManagementPolicy: Parallel  # one alone never becomes ready, so do not wait for the first
   selector:
     matchLabels: {app: coordinator}
   template:
@@ -17,54 +42,67 @@ spec:
         runAsUser: 10001
         runAsNonRoot: true
         fsGroup: 10001  # makes the volume writable by the image's non-root user
+      affinity:
+        podAntiAffinity:  # on several machines, losing one must not take two of them
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app: coordinator}
       containers:
         - name: coordinator
           image: emergency/coordinator:dev
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
+            - containerPort: 8001
           env:
             - {name: DATA_DIR, value: /data}
+            - name: COORDINATOR_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+            - name: COORDINATOR_PEERS  # name=host:http-port:raft-port
+              value: "coordinator-0=coordinator-0.coordinators:8000:8001,\
+                coordinator-1=coordinator-1.coordinators:8000:8001,\
+                coordinator-2=coordinator-2.coordinators:8000:8001"
           envFrom:
             - configMapRef: {name: storage-config}
           readinessProbe:
+            # Not ready until it is in touch with a leader. So an update replaces
+            # the next pod only once this one counts again.
             httpGet: {path: /readyz, port: 8000}
-            periodSeconds: 5
+            periodSeconds: 2
           livenessProbe:
-            # Lenient: after a restart every node must register again, and all
-            # but one node per shard must sync.
             httpGet: {path: /healthz, port: 8000}
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 6
+          lifecycle:
+            preStop:
+              sleep: {seconds: 2}  # new calls stop arriving first; then it hands over the lead
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {memory: 256Mi}
           volumeMounts:
             - {name: data, mountPath: /data}
-      volumes:
-        - name: data
-          persistentVolumeClaim: {claimName: coordinator-data}
+  # Each keeps its own copy of what the group has agreed on: which nodes of each
+  # shard hold every acknowledged write. One that loses its volume gets a new
+  # copy from the others.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 16Mi}
 ---
-# The coordinator's state file: which nodes of each shard hold every
-# acknowledged write. Without it, an outdated node could become primary after
-# a restart, and the newer writes would be lost.
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: coordinator-data
-spec:
-  accessModes: [ReadWriteOnce]
-  resources:
-    requests: {storage: 16Mi}
----
-apiVersion: v1
-kind: Service
+apiVersion: policy/v1
+kind: PodDisruptionBudget
 metadata:
   name: coordinator
 spec:
-  selector: {app: coordinator}
-  ports:
-    - port: 8000
-      targetPort: 8000
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: coordinator}
