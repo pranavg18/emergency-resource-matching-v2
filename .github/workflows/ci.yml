@@ -11,7 +11,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: gofmt
-        run: test -z "$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
+        run: test -z "$(gofmt -l cmd internal tests)" || { gofmt -l cmd internal tests; exit 1; }
       - run: go vet ./...
       - run: go test -race ./...
   test:
@@ -29,6 +29,29 @@ jobs:
       # The integration suite builds and starts the Go coordinator and storage node.
       - run: python -m pytest tests -q
       - run: docker compose config --quiet
+  # Processes are killed, frozen, emptied and cut off while clients use the system.
+  # Every run makes other choices. If one fails, its recording is kept below.
+  consistency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: pip install -r requirements.txt
+      - name: Storage
+        run: go run ./tests/consistency -seconds 60
+      - name: Matching
+        if: success() || failure()
+        run: go run ./tests/consistency -matching -python python -seconds 60
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: consistency
+          path: artifacts/consistency
   images:
     runs-on: ubuntu-latest
     steps:
