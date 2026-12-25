@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -152,7 +153,37 @@ def test_scan_filters_match_string_fields_only(cluster):
     assert scan(cluster.url, prefix="resource:", type="water").json()["count"] == 0
 
 
-@pytest.mark.parametrize("params", [{}, {"prefix": "order:"}, {"prefix": "request:", "type": ""}])
+def test_pages_run_through_all_shards_in_key_order(cluster):
+    stored = {f"request:{n:08x}-0000-4000-8000-000000000000": "OPEN" if n % 5 == 0 else "DONE" for n in range(60)}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for reply in pool.map(lambda item: put(cluster.url, item[0], json.dumps({"status": item[1]})), stored.items()):
+            assert reply.status_code == 200
+    for status, limit in ((None, 7), (None, 5000), ("DONE", 10), ("OPEN", 3)):
+        keys, params = [], {"prefix": "request:", "status": status, "limit": limit}
+        while True:
+            body = scan(cluster.url, **params).json()
+            assert body["count"] == len(body["records"]) <= limit
+            keys += [record["key"] for record in body["records"]]
+            if "next" not in body:
+                break
+            params["after"] = body["next"]
+        assert keys == [key for key in stored if status in (None, stored[key])]
+
+
+def test_newest_merges_every_shard(cluster):
+    for _ in range(2):  # the second round decides
+        for key in SHARD_EXAMPLES:
+            put(cluster.url, key, '{"status":"DONE"}')
+            time.sleep(.005)  # updated_at has milliseconds
+    body = scan(cluster.url, prefix="request:", status="DONE", newest=2).json()
+    assert [record["key"] for record in body["records"]] == list(SHARD_EXAMPLES)[2:0:-1]
+    assert (body["count"], body["total"]) == (2, 3)
+
+
+@pytest.mark.parametrize("params", [
+    {}, {"prefix": "order:"}, {"prefix": "request:", "type": ""}, {"prefix": "request:", "limit": 0},
+    {"prefix": "resource:", "after": KEY}, {"prefix": "request:", "newest": 5},
+])
 def test_scan_rejects_bad_parameters(cluster, params):
     assert scan(cluster.url, **params).status_code == 400
 

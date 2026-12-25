@@ -226,10 +226,10 @@ function renderMarkers() {
   }
 
   const { total, open, closedOmitted } = state.requestTotals;
-  const omitted = closedOmitted ? ` · ${closedOmitted} oldest closed not shown` : "";
+  const omitted = closedOmitted ? ` · ${closedOmitted} older closed not shown` : "";
   $("counts").textContent = `${total} requests (${open} open)${omitted} · ${state.resources.size} resources`;
   if (closedOmitted) {
-    $("counts").title = "Every open request is on the map; only the oldest completed or cancelled ones are left off.";
+    $("counts").title = "Every open request is on the map; only those completed or cancelled longest ago are left off.";
   } else {
     $("counts").removeAttribute("title");
   }
@@ -407,6 +407,7 @@ $("resource-form").addEventListener("submit", async (e) => {
 for (const id of ["show-closed", "show-offline", "type-filter"]) {
   $(id).addEventListener("change", () => { renderMarkers(); renderSelection(); });
 }
+$("show-closed").addEventListener("change", () => refresh()); // closed requests are fetched only while shown
 
 $("fit").addEventListener("click", () => {
   const points = [...markers.request.values(), ...markers.resource.values()].map((m) => m.getLatLng());
@@ -421,13 +422,21 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const [reqs, res, cluster] = await Promise.all([api("GET", "all-requests"), api("GET", "resources"), api("GET", "cluster")]);
+    const list = $("show-closed").checked ? "all-requests?closed=true" : "all-requests";
+    const [reqs, res, cluster] = await Promise.all([api("GET", list), api("GET", "resources"), api("GET", "cluster")]);
     const ok = reqs.ok && res.ok && cluster.ok;
     const pill = $("connection");
     pill.className = `pill ${ok ? "ok" : "bad"}`;
     pill.textContent = ok ? "connected" : `problem: ${errorText([reqs, res, cluster].find((r) => !r.ok))}`;
     if (reqs.ok) {
-      state.requests = new Map(reqs.data.requests.map((v) => [v.id, v]));
+      const requests = new Map(reqs.data.requests.map((v) => [v.id, v]));
+      // The selected request stays in view when it closes and leaves the list.
+      const { kind, id } = state.selected || {};
+      if (kind === "request" && !requests.has(id)) {
+        const selected = await api("GET", `requests/${id}`);
+        if (selected.ok) requests.set(id, selected.data);
+      }
+      state.requests = requests;
       state.requestTotals = { total: reqs.data.count, open: reqs.data.open, closedOmitted: reqs.data.closed_omitted };
     }
     if (res.ok) state.resources = new Map(res.data.resources.map((v) => [v.id, v]));

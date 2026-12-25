@@ -7,6 +7,10 @@ from common import metrics
 from common.config import Settings
 from common.core import APIError, CLOSED, OPEN, TYPES, Conflict, Unavailable, log, now
 
+# A request is PENDING while its message is being worked on: five searches in about
+# 25 s. After this long the message is lost, or stuck behind many others.
+LOST_AFTER_S = 300
+
 
 class ClaimResult(Enum):
     CLAIMED = "claimed"
@@ -28,7 +32,7 @@ class Matcher:
 
     def ranked(self, value, excluded, resources=None):
         if resources is None:
-            resources = [r["value"] for r in self.storage.scan("resource:", value["type"])]
+            resources = [r["value"] for r in self.storage.scan("resource:", value["type"], "AVAILABLE")]
         return sorted((r for r in resources if r.get("type") == value["type"] and r["id"] not in excluded
                        and r["status"] == "AVAILABLE" and r["availability"] > 0
                        and distance(value["location"], r["location"]) <= self.radius),
@@ -156,8 +160,7 @@ class Matcher:
         no broker to be up. Each free unit is offered to one request: the others
         would search for nothing. The offer reserves nothing; `match` still decides.
         """
-        waiting = [r["value"] for r in self.storage.scan("request:")
-                   if r["value"].get("status") == "UNMATCHED"]
+        waiting = [r["value"] for r in self.storage.scan("request:", status="UNMATCHED")]
         served = self.serve(waiting, stopped) if waiting else Counter()
         for kind in TYPES:
             metrics.WAITING.labels(kind).set(sum(v["type"] == kind for v in waiting) - served[kind])
@@ -166,33 +169,31 @@ class Matcher:
 
     def serve(self, waiting, stopped):
         """The part of `rematch` that does the matching: how many it matched, by type."""
-        resources = [r["value"] for r in self.storage.scan("resource:")]
-        # A matcher that died halfway left the unit claimed and the request open.
-        # No free unit shows that, and only finishing the match makes use of it.
-        claimed = {request_id for r in resources
-                   for request_id in r.get("assigned_request_ids", ())}
+        resources = [r["value"] for r in self.storage.scan("resource:", status="AVAILABLE")]
         served = Counter()
         for value in sorted(waiting, key=lambda v: (v["created_at"], v["id"])):
             if stopped():
                 break
-            if value["id"] not in claimed:
+            try:
                 offers = self.ranked(value, (), resources)
                 if not offers:
                     continue
                 offers[0]["availability"] -= 1
-            try:
                 if self.match(value["id"])["matched"]:
                     served[value["type"]] += 1
-            except APIError as exc:
-                # Closed by now, or busy. It must not hold up the requests behind it.
-                log("rematch_skipped", request_id=value["id"], reason=str(exc))
+            except Exception as exc:
+                # Closed by now, busy, or a damaged record. It must not hold up the requests behind it.
+                log("rematch_skipped", request_id=value["id"], error=type(exc).__name__, reason=str(exc))
         return served
 
     def sweep(self, publisher, age=30):
-        for record in self.storage.scan("request:"):
+        for record in self.storage.scan("request:", status="PENDING"):
             value = record["value"]
-            elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(value["created_at"])).total_seconds()
-            if value["status"] == "PENDING" and not value["queued"] and elapsed >= age:
+            waited = (datetime.now(timezone.utc) - datetime.fromisoformat(value["created_at"])).total_seconds()
+            if waited >= LOST_AFTER_S:
+                log("message_overdue", request_id=value["id"])
+                self.mark_unmatched(value["id"])  # `rematch` takes it from here.
+            elif not value["queued"] and waited >= age:
                 try:
                     publisher("request.created", {"request_id": value["id"], "attempt": 0,
                                                   "correlation_id": "sweep-" + value["id"]})
@@ -207,7 +208,7 @@ class Matcher:
                     pass
         for record in self.storage.scan("resource:"):
             resource = record["value"]
-            for request_id, attempt in resource["assigned_request_ids"].items():
+            for request_id, attempt in resource.get("assigned_request_ids", {}).items():
                 try:
                     value = self.storage.get("request:" + request_id)["value"]
                 except APIError as exc:
@@ -217,3 +218,11 @@ class Matcher:
                 named = value["assigned_resource_id"] or value["candidate_resource_id"]
                 if value["status"] in CLOSED or named != resource["id"]:
                     self.release(resource["id"], request_id, attempt)
+                elif value["status"] in OPEN:
+                    # Its matcher is about to save the match, or died before it could.
+                    # Finishing it is safe either way, and `rematch` cannot: it goes
+                    # by free units, and this one is taken.
+                    try:
+                        self.match(request_id)
+                    except APIError as exc:
+                        log("sweep_match_failed", request_id=request_id, reason=str(exc))

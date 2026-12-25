@@ -38,8 +38,7 @@ def create_app(storage=None, publisher=None):
             raise APIError("invalid resource type")
         if status is not None and status not in {"AVAILABLE", "BUSY", "OFFLINE"}:
             raise APIError("invalid resource status")
-        values = [r["value"] for r in storage.scan("resource:", kind)]
-        values = [v for v in values if status is None or v["status"] == status]
+        values = [r["value"] for r in storage.scan("resource:", kind, status)]
         return {"count": len(values), "resources": values}
 
     @app.put("/resources/<resource_id>/status")

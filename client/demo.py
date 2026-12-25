@@ -89,16 +89,12 @@ class Demo:
             self.kube("scale", "deployment/matching-service", f"--replicas={spec['replicas']}")
             self.kube("rollout", "status", "deployment/matching-service", "--timeout=180s")
 
-    def records(self, ids):
-        # Only this run's requests matter; skip any other record in the shared
-        # keyspace, including ones that do not follow the request schema.
-        return {r["value"]["id"]: r["value"] for r in self.storage.scan("request:")
-                if r["value"].get("id") in ids}
-
     def settled(self, ids):
-        records = self.records(ids)
-        return records if len(records) == len(ids) and all(
-            r["status"] in {"MATCHED", "UNMATCHED"} for r in records.values()) else None
+        """This run's requests once all are MATCHED or UNMATCHED, whatever else is stored."""
+        # In this order, so that one matched between the two reads is not missed.
+        found = {r["value"]["id"]: r["value"] for status in ("UNMATCHED", "MATCHED")
+                 for r in self.storage.scan("request:", status=status) if r["value"].get("id") in ids}
+        return found if len(found) == len(ids) else None
 
     def batch(self, name, count, capacity, interrupt=None):
         # Keep each run outside every existing resource's matching radius.

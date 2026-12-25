@@ -880,7 +880,7 @@
     {
       "id": 20,
       "type": "row",
-      "title": "What full reads cost",
+      "title": "What reads cost",
       "collapsed": false,
       "gridPos": {
         "x": 0,
@@ -893,8 +893,8 @@
     {
       "id": 21,
       "type": "timeseries",
-      "title": "Time per full read (95% within)",
-      "description": "",
+      "title": "Time per read of many records (95% within)",
+      "description": "A lookup by status, a page, or everything. Reads of a single record are not included.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -937,8 +937,8 @@
     {
       "id": 22,
       "type": "timeseries",
-      "title": "Records per full read",
-      "description": "",
+      "title": "Records read each time",
+      "description": "Closed requests must not add to this. If it climbs with every request ever made, something reads the whole history.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

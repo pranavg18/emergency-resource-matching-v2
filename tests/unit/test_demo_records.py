@@ -5,17 +5,18 @@ from types import SimpleNamespace
 from client.demo import Demo
 
 
-def test_records_skip_foreign_and_malformed_request_records(monkeypatch):
+def test_settled_skips_foreign_and_malformed_request_records(monkeypatch):
     demo = Demo(SimpleNamespace(coordinator="http://coordinator.invalid"))
     stored = [
-        {"key": "request:a", "value": {"id": "a", "status": "MATCHED"}},
-        {"key": "request:b", "value": {"id": "b", "status": "PENDING"}},
-        {"key": "request:x", "value": {"type": "water", "phase": "left by another tool"}},
-        {"key": "request:y", "value": {"id": "y", "status": "CANCELLED"}},
+        {"id": "a", "status": "MATCHED"},
+        {"id": "b", "status": "PENDING"},
+        {"type": "water", "status": "MATCHED", "phase": "left by another tool"},
+        {"id": "y", "status": "UNMATCHED"},
     ]
-    monkeypatch.setattr(demo.storage, "scan", lambda prefix: stored)
+    monkeypatch.setattr(demo.storage, "scan", lambda prefix, status: [
+        {"key": "request:x", "value": value} for value in stored if value["status"] == status])
 
-    records = demo.records({"a", "b"})
-
-    assert set(records) == {"a", "b"}
-    assert records["a"]["status"] == "MATCHED"
+    assert demo.settled({"a", "b"}) is None  # b is still pending
+    stored[1]["status"] = "UNMATCHED"
+    settled = demo.settled({"a", "b"})
+    assert {i: value["status"] for i, value in settled.items()} == {"a": "MATCHED", "b": "UNMATCHED"}

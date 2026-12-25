@@ -49,11 +49,24 @@ def test_wire_format_cas_round_trip_and_filter(cluster, calls):
     assert client.get(KEY)["value"] == value
     client.put(SECOND_KEY, {"type": "food"}, 0)
     assert [record["key"] for record in client.scan("resource:", "water")] == [KEY]
+    assert client.scan("resource:", "water", "AVAILABLE") == []
     with pytest.raises(Conflict):
         client.put(KEY, {"type": "water", "availability": 0}, 0)
     assert client.put(KEY, {**value, "availability": 1}, 1)["version"] == 2
     assert client.ready()
     assert calls and all(timeout == INTERNAL_HTTP_TIMEOUT_S for timeout in calls)
+
+
+def test_a_scan_returns_every_record_whatever_the_page_size(cluster, calls, monkeypatch):
+    client = StorageClient(cluster.url)
+    keys = [f"resource:{n:08x}-0000-4000-8000-000000000000" for n in range(20)]
+    for n, key in enumerate(keys):
+        client.put(key, {"status": "BUSY" if n % 4 else "AVAILABLE"}, 0)
+    calls.clear()
+    monkeypatch.setattr("common.storage.PAGE", 6)
+    assert [record["key"] for record in client.scan("resource:")] == keys
+    assert [record["key"] for record in client.scan("resource:", status="AVAILABLE")] == keys[::4]
+    assert len(calls) >= 5
 
 
 def test_not_found_and_tombstone_are_404(cluster):

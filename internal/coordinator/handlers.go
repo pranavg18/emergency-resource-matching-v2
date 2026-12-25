@@ -10,6 +10,7 @@ import (
 
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/scan"
 )
 
 // MaxNodeIDLength bounds node ids and store ids, in characters.
@@ -227,24 +228,12 @@ func (a *API) deleteData(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) scanData(w http.ResponseWriter, r *http.Request) {
-	q := httpx.Query(r)
-	prefix := q.Get("prefix")
-	if !q.Has("prefix") || !contract.ValidPrefix(prefix) {
-		reply(w, r, nil, httpx.Invalid("prefix must be one of %s", strings.Join(contract.ScanPrefixes, ", ")))
+	q, err := scan.Parse(r)
+	if err != nil {
+		reply(w, r, nil, err)
 		return
 	}
-	filters := map[string]string{}
-	for _, name := range []string{"type", "status"} {
-		if !q.Has(name) {
-			continue
-		}
-		if q.Get(name) == "" {
-			reply(w, r, nil, httpx.Invalid("%s must not be empty", name))
-			return
-		}
-		filters[name] = q.Get(name)
-	}
-	result, err := a.Router.Scan(r.Context(), prefix, filters)
+	result, err := a.Router.Scan(r.Context(), q)
 	reply(w, r, result, err)
 }
 

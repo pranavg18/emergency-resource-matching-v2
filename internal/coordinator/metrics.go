@@ -78,13 +78,13 @@ func NewMetrics() *Metrics {
 	m := &Metrics{
 		scanSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "emergency_scan_duration_seconds",
-			Help:    "Time to read every record under a prefix from all shards.",
+			Help:    "Time to answer a scan: a lookup by status, one page, or everything.",
 			Buckets: []float64{.001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
 		}, []string{"prefix"}),
 		scanRecords: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "emergency_scan_records",
-			Help:    "Records returned by one full read of a prefix.",
-			Buckets: []float64{10, 100, 1000, 10_000, 100_000, 1_000_000},
+			Help:    "Records the storage nodes read out to answer one scan.",
+			Buckets: []float64{1, 10, 100, 1000, 10_000, 100_000, 1_000_000},
 		}, []string{"prefix"}),
 		syncSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "emergency_sync_duration_seconds",

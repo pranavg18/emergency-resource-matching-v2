@@ -24,6 +24,16 @@ import (
 // FileName is the database file inside DATA_DIR.
 const FileName = "node.db"
 
+// status is a value's top-level "status" if the value is a JSON object that
+// holds a string there, and NULL otherwise. json_type fails on text that is not
+// JSON, and a failing index expression would refuse the write, hence json_valid.
+const status = `CASE WHEN json_valid(value) THEN
+    CASE json_type(value, '$.status') WHEN 'text' THEN json_extract(value, '$.status') END END`
+
+// The indexes find the live records of one status without reading the others:
+// in key order, and by the time of their last write. SQLite updates them in the
+// transaction that writes the row, whichever program writes it, so they cannot
+// drift. A file from before they existed gets them when it is opened.
 const schema = `
 CREATE TABLE IF NOT EXISTS kv (
     key        TEXT    PRIMARY KEY,
@@ -35,7 +45,16 @@ CREATE TABLE IF NOT EXISTS kv (
 CREATE TABLE IF NOT EXISTS meta (
     name  TEXT PRIMARY KEY,
     value TEXT NOT NULL
-)`
+);
+CREATE INDEX IF NOT EXISTS kv_status_key ON kv (` + status + `, key) WHERE deleted = 0;
+CREATE INDEX IF NOT EXISTS kv_status_time ON kv (` + status + `, updated_at) WHERE deleted = 0`
+
+// The live rows of one status, through a named index. Left to choose, SQLite
+// sorts every such row by time instead of reading the newest few in order.
+const (
+	byStatusKey  = " INDEXED BY kv_status_key WHERE deleted = 0 AND " + status + " = ?"
+	byStatusTime = " INDEXED BY kv_status_time WHERE deleted = 0 AND " + status + " = ?"
+)
 
 const upsert = `INSERT INTO kv (key, value, version, deleted, updated_at) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT(key) DO UPDATE SET value = excluded.value, version = excluded.version,
@@ -303,30 +322,90 @@ func (s *Store) Digest() (map[string]DigestEntry, error) {
 	return entries, rows.Err()
 }
 
-// Scan returns the live rows whose key starts with prefix, ordered by key. It
-// uses a range on the primary key rather than LIKE, which ignores case and
-// cannot use the index; the upper bound replaces the prefix's last byte with
-// the next one (':' becomes ';').
-func (s *Store) Scan(prefix string) ([]Record, error) {
+// maxPageBytes ends a page early when its values are large, so that the reply
+// stays well below httpx.MaxBodyBytes and quick to send.
+const maxPageBytes = 8 << 20
+
+const columns = "SELECT key, value, version, deleted, updated_at FROM kv"
+
+// keyRange returns the bounds of the keys that start with prefix. A range on
+// the key, unlike LIKE, respects case and can use an index; the upper bound
+// replaces the prefix's last byte with the next one (':' becomes ';').
+func keyRange(prefix string) (string, string, error) {
 	if !contract.ValidPrefix(prefix) {
-		return nil, fmt.Errorf("unsupported prefix %q", prefix)
+		return "", "", fmt.Errorf("unsupported prefix %q", prefix)
 	}
-	upper := prefix[:len(prefix)-1] + string(rune(prefix[len(prefix)-1]+1))
-	rows, err := s.db.Query("SELECT key, value, version, deleted, updated_at FROM kv "+
-		"WHERE key >= ? AND key < ? AND deleted = 0 ORDER BY key", prefix, upper)
+	return prefix, prefix[:len(prefix)-1] + string(rune(prefix[len(prefix)-1]+1)), nil
+}
+
+// Scan returns the live rows whose key starts with prefix and comes after the
+// key after ("" for the start), in key order. A withStatus other than "" keeps
+// only the rows with that status.
+//
+// With a limit above 0 it returns one page: at most limit rows, and fewer if
+// their values are large. next is then the key to continue after, or "" if
+// there is nothing more.
+func (s *Store) Scan(prefix, withStatus, after string, limit int) (records []Record, next string, err error) {
+	low, high, err := keyRange(prefix)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	query, args := columns, []any{}
+	if withStatus != "" {
+		query, args = query+byStatusKey, append(args, withStatus)
+	} else {
+		query += " WHERE deleted = 0"
+	}
+	query, args = query+" AND key > ? AND key < ? ORDER BY key", append(args, max(low, after), high)
+	if limit > 0 {
+		query, args = query+" LIMIT ?", append(args, limit)
+	}
+	records, full, err := s.list(query, limit > 0, args...)
+	if err != nil {
+		return nil, "", err
+	}
+	if full || (limit > 0 && len(records) == limit) {
+		next = records[len(records)-1].Key
+	}
+	return records, next, nil
+}
+
+// Newest returns the n live rows under prefix with that status that were
+// written last, latest first, or fewer if their values are large. total counts
+// all the rows with that status.
+func (s *Store) Newest(prefix, withStatus string, n int) (records []Record, total int64, err error) {
+	low, high, err := keyRange(prefix)
+	if err != nil {
+		return nil, 0, err
+	}
+	err = s.db.QueryRow("SELECT COUNT(*) FROM kv"+byStatusKey+" AND key > ? AND key < ?", withStatus, low, high).Scan(&total)
+	if err != nil {
+		return nil, 0, err
+	}
+	records, _, err = s.list(columns+byStatusTime+" AND key > ? AND key < ? ORDER BY updated_at DESC LIMIT ?",
+		true, withStatus, low, high, n)
+	return records, total, err
+}
+
+// list runs a query for columns. A paged one stops once the values add up to
+// maxPageBytes, which full reports.
+func (s *Store) list(query string, paged bool, args ...any) (records []Record, full bool, err error) {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, false, err
 	}
 	defer rows.Close()
-	records := []Record{}
-	for rows.Next() {
+	records = []Record{}
+	size := 0
+	for !full && rows.Next() {
 		var r Record
 		if err := rows.Scan(&r.Key, &r.Value, &r.Version, &r.Deleted, &r.UpdatedAt); err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		records = append(records, r)
+		records, size = append(records, r), size+len(r.Value)
+		full = paged && size >= maxPageBytes
 	}
-	return records, rows.Err()
+	return records, full, rows.Err()
 }
 
 // Stats counts live rows and tombstones and finds the highest version.

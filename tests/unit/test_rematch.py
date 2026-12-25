@@ -90,6 +90,7 @@ def until(condition, timeout=6):
 def waiting(storage, created_at=None, **fields):
     value = new_record({"type": "water", "details": "water needed", "location": HERE, **fields})
     value.update(status="UNMATCHED", queued=True, created_at=created_at or value["created_at"])
+    value.update({name: fields[name] for name in ("status", "queued") if name in fields})
     storage.put("request:" + value["id"], value, 0)
     return value["id"]
 
@@ -167,13 +168,14 @@ def test_two_matchers_never_give_a_unit_out_twice(broker, monkeypatch):
     assert len(matched) == 10
 
 
-def test_a_match_cut_off_halfway_is_finished(broker, monkeypatch):
+@pytest.mark.parametrize("status", ["PENDING", "UNMATCHED"])
+def test_a_match_cut_off_halfway_is_finished(broker, monkeypatch, status):
     """The matcher dies after it takes the last unit and before it saves the match."""
     class Killed(BaseException):
         pass
 
     storage = FakeStorage()
-    request_id, resource_id = waiting(storage), resource(storage)
+    request_id, resource_id = waiting(storage, status=status), resource(storage)
     matcher = Matcher(storage)
     claim = matcher.claim
 
@@ -184,7 +186,7 @@ def test_a_match_cut_off_halfway_is_finished(broker, monkeypatch):
     matcher.claim = die
     with pytest.raises(Killed):
         matcher.match(request_id)
-    assert request_status(storage, request_id) == "UNMATCHED"
+    assert request_status(storage, request_id) == status
     with matching(storage, monkeypatch, sweep_every=1):
         assert until(lambda: request_status(storage, request_id) == "MATCHED")
     value = storage.get("resource:" + resource_id)["value"]
@@ -221,7 +223,46 @@ def test_no_waiting_requests_cost_one_scan():
     resource(storage)
     storage.scan = Mock(wraps=storage.scan)
     Matcher(storage).rematch()
-    storage.scan.assert_called_once_with("request:")
+    storage.scan.assert_called_once_with("request:", status="UNMATCHED")
+
+
+def test_no_pass_reads_closed_requests():
+    storage = FakeStorage()
+    for status in ("PENDING", "UNMATCHED"):
+        waiting(storage, status=status)
+    resource(storage)
+    storage.scan = Mock(wraps=storage.scan)
+    matcher = Matcher(storage)
+    matcher.sweep(Mock())
+    matcher.rematch()
+    reads = [call.kwargs.get("status") for call in storage.scan.call_args_list if call.args == ("request:",)]
+    assert reads == ["PENDING", "UNMATCHED"]
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_a_pending_request_without_a_message_is_matched(broker, monkeypatch, queued):
+    """Its message is lost, or could never be sent. Only the sweep can find it."""
+    storage = FakeStorage()
+    lost = waiting(storage, "2026-01-01T00:00:00.000Z", status="PENDING", queued=queued)
+    recent = waiting(storage, status="PENDING")  # Its message may still arrive.
+    resource(storage, availability=2)
+    broker.down = True
+    with matching(storage, monkeypatch, sweep_every=1):
+        assert until(lambda: request_status(storage, lost) == "MATCHED")
+        time.sleep(1.5)
+    assert request_status(storage, recent) == "PENDING"
+
+
+def test_a_late_message_after_the_sweep_gave_up_changes_nothing():
+    storage = FakeStorage()
+    request_id = waiting(storage, "2026-01-01T00:00:00.000Z", status="PENDING")
+    resource_id = resource(storage, availability=2)
+    matcher = Matcher(storage)
+    matcher.sweep(Mock())
+    matcher.rematch()
+    Worker(matcher).handle({"request_id": request_id, "attempt": 0})
+    value = storage.get("resource:" + resource_id)["value"]
+    assert value["availability"] == 1 and set(value["assigned_request_ids"]) == {request_id}
 
 
 def test_a_request_that_fails_does_not_hold_up_the_others():
@@ -242,6 +283,21 @@ def test_a_request_that_fails_does_not_hold_up_the_others():
     matcher.match = first_is_busy_second_is_cancelled
     matcher.rematch()
     assert [request_status(storage, i) for i in ids] == ["UNMATCHED", "CANCELLED", "MATCHED"]
+
+
+def test_a_damaged_request_does_not_hold_up_the_others():
+    """The queue drops it as a dead letter. The sweep then finds it PENDING for too long."""
+    storage = FakeStorage()
+    resource(storage, availability=2)
+    damaged = waiting(storage, "2026-01-01T00:00:00.000Z", status="PENDING")
+    record = storage.get("request:" + damaged)
+    del record["value"]["location"]
+    storage.put(record["key"], record["value"], record["version"])
+    healthy = waiting(storage)
+    matcher = Matcher(storage)
+    matcher.sweep(Mock())
+    matcher.rematch()
+    assert request_status(storage, healthy) == "MATCHED"
 
 
 def test_shutdown_stops_between_two_requests():
