@@ -20,7 +20,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: storage-s0-a
-  labels: {app: storage-node, shard: "0"}
+  labels: {app: storage-node, shard: "0", copy: a}
 spec:
   serviceName: storage
   replicas: 1
@@ -73,7 +73,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: storage-s0-b
-  labels: {app: storage-node, shard: "0"}
+  labels: {app: storage-node, shard: "0", copy: b}
 spec:
   serviceName: storage
   replicas: 1
@@ -126,7 +126,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: storage-s1-a
-  labels: {app: storage-node, shard: "1"}
+  labels: {app: storage-node, shard: "1", copy: a}
 spec:
   serviceName: storage
   replicas: 1
@@ -179,7 +179,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: storage-s1-b
-  labels: {app: storage-node, shard: "1"}
+  labels: {app: storage-node, shard: "1", copy: b}
 spec:
   serviceName: storage
   replicas: 1
@@ -232,7 +232,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: storage-s2-a
-  labels: {app: storage-node, shard: "2"}
+  labels: {app: storage-node, shard: "2", copy: a}
 spec:
   serviceName: storage
   replicas: 1
@@ -285,7 +285,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: storage-s2-b
-  labels: {app: storage-node, shard: "2"}
+  labels: {app: storage-node, shard: "2", copy: b}
 spec:
   serviceName: storage
   replicas: 1

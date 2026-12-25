@@ -13,10 +13,12 @@ import os
 from dataclasses import dataclass
 from typing import Mapping, Optional
 
-# Every internal HTTP call sets an explicit timeout (the `requests` library has
-# none by default). Recovery sync is the one slower call.
-INTERNAL_HTTP_TIMEOUT_S = 2.0
-SYNC_HTTP_TIMEOUT_S = 30.0
+# Every internal HTTP call sets explicit timeouts (the `requests` library has none
+# by default): to connect, and to wait for the answer. A coordinator lets a call
+# wait up to 3 s for a new leader (internal/coordinator/front.go); giving up
+# earlier would turn that into an error. Connecting takes no time, unless the
+# coordinator is gone with its address, and then another one should be tried.
+INTERNAL_HTTP_TIMEOUT_S = (1.0, 5.0)
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})

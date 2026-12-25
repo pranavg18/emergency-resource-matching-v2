@@ -6,15 +6,23 @@ without changing record envelopes. Services never need to handle serialized valu
 import copy
 import json
 import threading
+import time
 from urllib.parse import quote
 
 import requests
 from flask import g, has_request_context
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
 from common.config import INTERNAL_HTTP_TIMEOUT_S, Settings
 from common.core import APIError, Conflict, Unavailable, correlation
 
 PAGE = 3000  # records per call; the coordinator reads a third of them from each shard
+
+
+def refused(exc):
+    """The connection was never made."""
+    reason = getattr(exc.args[0], "reason", None) if exc.args else None
+    return isinstance(reason, (NewConnectionError, ConnectTimeoutError))
 
 
 def selected(record, kind, status):
@@ -28,13 +36,19 @@ class StorageClient:
 
     def call(self, method, path, **kwargs):
         request_id = getattr(g, "correlation_id", correlation.get()) if has_request_context() else correlation.get()
-        try:
-            response = requests.request(
-                method, self.url + path, timeout=INTERNAL_HTTP_TIMEOUT_S,
-                headers={"X-Request-ID": request_id}, **kwargs,
-            )
-        except requests.RequestException as exc:
-            raise Unavailable() from exc
+        for pause in (.05, .1, .2, None):
+            try:
+                response = requests.request(
+                    method, self.url + path, timeout=INTERNAL_HTTP_TIMEOUT_S,
+                    headers={"X-Request-ID": request_id}, **kwargs,
+                )
+                break
+            except requests.RequestException as exc:
+                # A coordinator that is gone may still be on the list for a moment.
+                # Nothing was sent, so another one can be tried, also for a write.
+                if pause is None or not refused(exc):
+                    raise Unavailable() from exc
+                time.sleep(pause)
         # Upstream crashes, proxy errors and malformed replies must not become 500s
         # in the public services or leak internal HTML/exception text to clients.
         if response.status_code >= 500 or 300 <= response.status_code < 400:

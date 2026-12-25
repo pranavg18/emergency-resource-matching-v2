@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -110,9 +111,9 @@ type StaleNode struct {
 	Shard  int
 }
 
-// Registry holds membership in memory. After a coordinator restart the nodes
-// register again (their heartbeats get 404), and the in-sync sets come from
-// disk: see Restore and Persist.
+// Registry holds membership in memory, for as long as this coordinator leads.
+// Under a new leader the nodes register again, and the in-sync sets come from
+// the group's saved state: see Restore and Persist.
 //
 // A shard's in-sync set is the nodes that hold every acknowledged write.
 // Admission rule, applied when a node registers and when a node marked DOWN
@@ -140,16 +141,17 @@ type Registry struct {
 	now         func() time.Time
 
 	generation int64
+	urls       map[string]string // where each node was last, also those not back yet
 
-	save    func(SavedState) error // nil in tests that need no restart
+	save    func(SavedState) error // nil in tests that need no other coordinator
 	saveMu  sync.Mutex             // held across a save; taken before mu
-	changes int64                  // counts changes to any in-sync set
+	changes int64                  // counts changes to what is saved
 	saved   int64                  // the value of changes the last save covered
 }
 
 // NewRegistry returns an empty registry for shardCount shards.
 func NewRegistry(shardCount int, onNeedsSync func(string), logger *slog.Logger) *Registry {
-	r := &Registry{shardOf: map[string]int{}, onNeedsSync: onNeedsSync, logger: logger, now: time.Now}
+	r := &Registry{shardOf: map[string]int{}, urls: map[string]string{}, onNeedsSync: onNeedsSync, logger: logger, now: time.Now}
 	for s := 0; s < shardCount; s++ {
 		r.shards = append(r.shards, &shardInfo{shard: s, inSync: map[string]string{}, nodes: map[string]*NodeInfo{}})
 	}
@@ -159,37 +161,29 @@ func NewRegistry(shardCount int, onNeedsSync func(string), logger *slog.Logger) 
 	return r
 }
 
-// Restore starts from the state an earlier process saved (nil if none), and
-// from then on Persist writes it with save. Call it before the registry is
-// used, and Persist once before any storage node is called: the generation must
-// be on disk before a node sees it, or the next process could use it again.
-//
-// The generation is one more than the last, or the clock in milliseconds if
-// that is higher. So it also grows if someone deletes the saved state.
-func (r *Registry) Restore(state *SavedState, save func(SavedState) error) {
-	r.generation = r.now().UnixMilli()
-	if state != nil {
-		r.generation = max(r.generation, state.Generation+1)
-		for shard, ids := range state.InSync {
-			for _, id := range ids {
-				r.shards[shard].inSync[id] = state.Stores[id]
-			}
+// Restore starts from the group's saved state, and from then on Persist saves
+// changes to it. Call it before the registry is used.
+func (r *Registry) Restore(state SavedState, save func(SavedState) error) {
+	r.generation = state.Generation
+	for shard, ids := range state.InSync {
+		for _, id := range ids {
+			r.shards[shard].inSync[id] = state.Stores[id]
 		}
 	}
+	maps.Copy(r.urls, state.URLs)
 	r.save = save
-	r.changes++ // so the first Persist writes, and shows whether it can
 }
 
 // Generation is this coordinator's, set by Restore.
 func (r *Registry) Generation() int64 { return r.generation }
 
-// Persist returns once the in-sync sets on disk are as current as those in
-// memory; it writes only if they changed.
+// Persist returns once the saved in-sync sets are as current as those in
+// memory; it saves only if they changed.
 //
 // Acknowledge calls it before a write is acknowledged. A node that missed the
-// write has left the set in memory by then, so the set on disk never holds a
-// node that lacks an acknowledged write, and any member may lead after a
-// restart. A set on disk that is too small is safe: the missing node syncs.
+// write has left the set in memory by then, so the saved set never holds a node
+// that lacks an acknowledged write, and under a new coordinator any member may
+// lead. A saved set that is too small is safe: the missing node syncs.
 func (r *Registry) Persist() error {
 	r.mu.Lock()
 	current := r.save == nil || r.saved == r.changes
@@ -205,7 +199,7 @@ func (r *Registry) Persist() error {
 		return nil
 	}
 	changes := r.changes
-	state := SavedState{Generation: r.generation, InSync: make([][]string, len(r.shards)), Stores: map[string]string{}}
+	state := SavedState{Generation: r.generation, InSync: make([][]string, len(r.shards)), Stores: map[string]string{}, URLs: maps.Clone(r.urls)}
 	for i, info := range r.shards {
 		if info.provisional {
 			state.InSync[i] = []string{} // still open to a node that has data
@@ -256,6 +250,10 @@ func (r *Registry) Register(reg Registration) (NodeInfo, error) {
 		info.nodes[nodeID] = node
 	}
 	node.URL, node.StoreID, node.MaxVersion = reg.URL, reg.StoreID, reg.MaxVersion
+	if r.urls[nodeID] != reg.URL {
+		r.urls[nodeID] = reg.URL
+		r.changes++
+	}
 	node.LastHeartbeat = r.now()
 	r.shardOf[nodeID] = shard
 	if info.provisional && reg.MaxVersion > 0 {
@@ -313,6 +311,16 @@ func (r *Registry) Heartbeat(nodeID string) (NodeInfo, error) {
 		r.onNeedsSync(nodeID)
 	}
 	return result, nil
+}
+
+// Expected reports whether the shard has data but no primary: right after a
+// change of leader, until the first of its in-sync nodes is back.
+func (r *Registry) Expected(shard int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info := r.shards[shard]
+	node := info.nodes[info.primary]
+	return len(info.inSync) > 0 && (node == nil || node.State != Up)
 }
 
 // Primary is the shard's primary if it is UP, else nil.

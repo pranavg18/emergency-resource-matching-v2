@@ -5,6 +5,7 @@ the real kubectl so the manifests are rendered for real. Needs bash and kubectl.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,12 @@ echo "kubectl $*" >> "$STUB_DIR/calls.log"
 if [ "$1 $2" = "config current-context" ]; then echo "${MINIKUBE_PROFILE:-minikube}"; exit 0; fi
 if [ "$1" = kustomize ]; then exec "$REAL_KUBECTL" "$@"; fi
 if [ "$1" = apply ] && [ "$2" = -f ]; then cp "$3" "$STUB_DIR/applied.yaml"; fi
+if [ "$1 $2" = "get --raw" ]; then
+  for node in s0-a s0-b s1-a s1-b s2-a s2-b; do printf '{"node_id":"%s","url":"http://x","state":"%s"},' $node "${NODE_STATE:-UP}"; done
+  exit 0
+fi
+if [[ "$*" == *"get deployment coordinator"* ]]; then [ -n "${SINGLE_COORDINATOR:-}" ]; exit; fi
+if [ "$1 $2" = "get pv" ]; then echo "${SINGLE_COORDINATOR:-}"; exit 0; fi
 if [[ "$*" == *"rollout status statefulset"* ]] && [ -n "${FAIL_STATEFULSET:-}" ]; then
   echo 'error: statefulset "storage-s1-a" exceeded its progress deadline' >&2
   exit 1
@@ -98,6 +105,48 @@ def test_failed_storage_rollout_fails_the_script(stubs):
     assert "Done." not in result.stdout
     assert "exceeded its progress deadline" in result.stderr
     assert "deployment failed" in result.stderr
+
+
+def calls(stubs: Path, *containing: str) -> list[str]:
+    lines = (stubs / "calls.log").read_text().splitlines()
+    return [line for line in lines if any(text in line for text in containing)]
+
+
+def test_the_copies_of_a_shard_are_updated_in_turn(stubs):
+    assert run(stubs).returncode == 0
+    steps = calls(stubs, "apply -f", "rollout restart", "get --raw")
+    kinds = ["others" if "app!=storage-node" in step else "check" if "get --raw" in step
+             else re.sub(r".*(apply|restart).*copy=(.).*", r"\1 \2", step) if "copy=" in step else "restart others"
+             for step in steps]
+    # All six nodes must be up before a copy is stopped, and at the end.
+    assert kinds == ["others", "restart others", "restart others", "check", "apply a", "restart a",
+                     "check", "apply b", "restart b", "check"], steps
+    assert not calls(stubs, "delete", "patch")  # nothing to migrate
+
+
+def test_every_storage_node_belongs_to_one_of_the_copies(stubs):
+    assert run(stubs).returncode == 0
+    nodes = re.findall(r"^  labels:\n((?:    .*\n)+)  name: storage-s(\d)-(\w)$", (stubs / "applied.yaml").read_text(), re.M)
+    assert sorted((shard, copy) for _, shard, copy in nodes) == [(s, c) for s in "012" for c in "ab"]
+    assert all(f"    copy: {copy}\n" in labels and "    app: storage-node\n" in labels for labels, _, copy in nodes)
+
+
+def test_storage_that_stays_behind_fails_the_script(stubs):
+    (stubs / "bin" / "sleep").write_text("#!/usr/bin/env bash\n")
+    (stubs / "bin" / "sleep").chmod(0o755)
+    result = run(stubs, NODE_STATE="SYNCING")
+    assert result.returncode != 0 and "Done." not in result.stdout
+    # It goes on so far: the update may be what brings the nodes back.
+    assert calls(stubs, "apply -f") and "updating anyway" in result.stderr and "not all up and in sync" in result.stderr
+
+
+def test_the_volume_of_a_single_coordinator_goes_to_the_first_of_the_group(stubs):
+    assert run(stubs, SINGLE_COORDINATOR="pvc-123").returncode == 0
+    steps = calls(stubs, "delete", "patch", "apply")
+    # The old coordinator is gone before its state moves, and the group starts after that.
+    assert ["delete deployment coordinator" in steps[0], "Retain" in steps[1], "delete pvc coordinator-data" in steps[2],
+            "data-coordinator-0" in steps[3], "apply -f" in steps[4]] == [True] * 5, steps
+    assert all("pvc-123" in steps[i] for i in (1, 3))
 
 
 @pytest.mark.parametrize("tag", ["bad tag", "x;rm -rf /", "-leading-dash", "a" * 129])

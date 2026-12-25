@@ -29,8 +29,9 @@ type Unreachable struct{ Reason string }
 func (e *Unreachable) Error() string { return e.Reason }
 
 // errReplaced means a storage node refused this coordinator because a newer
-// one has called it. The node is healthy, so it must not be marked DOWN, and
-// whatever was being done is the new coordinator's business now.
+// one has called it. The node is healthy, so it must not be marked DOWN. If it
+// refused before anything was changed, the caller gets errNotLeader instead, and
+// the call is made again under the new leader.
 var errReplaced = httpx.NewError(http.StatusServiceUnavailable, "STORAGE_UNAVAILABLE",
 	"a newer coordinator has taken over from this one")
 
@@ -40,7 +41,7 @@ type Nodes struct {
 	Generation int64 // sent with every call, so that nodes can refuse all but the newest
 	// Replaced is called when a node knows a newer coordinator, perhaps many
 	// times. It must not block. This coordinator can do no more harm by then,
-	// but no good either, so it should stop. May be nil.
+	// but no good either, so it should stop leading. May be nil.
 	Replaced func(reason string)
 }
 

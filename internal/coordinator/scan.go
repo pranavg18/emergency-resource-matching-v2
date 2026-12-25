@@ -47,7 +47,7 @@ type part struct {
 // parallel and fails as a whole (503) if any shard cannot answer, rather than
 // return a silently partial list.
 func (rt *Router) Scan(ctx context.Context, q scan.Query) (ScanResult, error) {
-	started := time.Now()
+	started, confirmed := time.Now(), rt.confirm()
 	parts := make([]part, rt.registry.ShardCount())
 	errs := make([]error, len(parts))
 	var wg sync.WaitGroup
@@ -55,6 +55,9 @@ func (rt *Router) Scan(ctx context.Context, q scan.Query) (ScanResult, error) {
 		wg.Go(func() { parts[shard], errs[shard] = rt.scanShard(ctx, shard, q) })
 	}
 	wg.Wait()
+	if err := confirmed(); err != nil {
+		return ScanResult{}, err
+	}
 	var records []record
 	var total int64
 	read, next := 0, ""
@@ -103,6 +106,7 @@ func firstPage(records []record, next string, limit int) ([]record, string) {
 // scanShard reads one shard's part: a single page if q has a limit, and
 // otherwise page after page until the shard has no more.
 func (rt *Router) scanShard(ctx context.Context, shard int, q scan.Query) (part, error) {
+	rt.settle(shard)
 	ask := q
 	switch n := rt.registry.ShardCount(); {
 	case q.Limit > 0:
@@ -132,7 +136,7 @@ func (rt *Router) scanPage(ctx context.Context, shard int, q scan.Query) (part, 
 	for _, node := range rt.registry.Readable(shard) {
 		reply, err := rt.nodes.call(ctx, http.MethodGet, node.URL, "/internal/data", q.Values(), nil, NodeCallTimeout)
 		if errors.Is(err, errReplaced) {
-			return part{}, err
+			return part{}, errNotLeader
 		}
 		if err != nil {
 			rt.readFailed(shard, node, err)

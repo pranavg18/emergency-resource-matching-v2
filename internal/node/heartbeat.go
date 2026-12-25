@@ -24,8 +24,8 @@ const (
 //     node may start before the coordinator.
 //   - The interval comes from the registration reply, so it is set in one
 //     place, the coordinator.
-//   - A heartbeat answered with 404 means the coordinator restarted and forgot
-//     this node: register again.
+//   - A heartbeat answered with 404 means that the coordinator does not know
+//     this node, because it has restarted or only just leads: register again.
 //   - A coordinator takes a node only once the node refuses all earlier ones.
 //     It answers the first registration with its generation; the node saves
 //     that and registers again.
@@ -38,10 +38,26 @@ type Heartbeat struct {
 	MaxVersion func() (int64, error)
 	Logger     *slog.Logger
 
+	again      chan struct{} // see Again
 	registered bool
 	interval   time.Duration
 	view       string // "state role" as the coordinator last reported it
 	failing    bool
+}
+
+// Again makes Run register again at once: another coordinator leads now, and
+// does not know this node yet.
+func (h *Heartbeat) Again() {
+	select {
+	case h.again <- struct{}{}:
+	default: // it is about to
+	}
+}
+
+// NewHeartbeat returns a loop that has not started yet.
+func NewHeartbeat(cfg Config, client *http.Client, gate *Gate, storeID string, maxVersion func() (int64, error), logger *slog.Logger) *Heartbeat {
+	return &Heartbeat{Config: cfg, Client: client, Gate: gate, StoreID: storeID, MaxVersion: maxVersion, Logger: logger,
+		again: make(chan struct{}, 1)}
 }
 
 // Run loops until ctx is done.
@@ -54,28 +70,29 @@ func (h *Heartbeat) Run(ctx context.Context) {
 				backoff = firstBackoff
 				continue
 			}
-			if !sleep(ctx, backoff) {
-				return
-			}
+			h.sleep(ctx, backoff)
 			backoff = min(backoff*2, maxBackoff)
 			continue
 		}
-		if !sleep(ctx, h.interval) {
-			return
+		if h.sleep(ctx, h.interval) {
+			h.registered = false
+			continue
 		}
 		h.heartbeat(ctx)
 	}
 }
 
-func sleep(ctx context.Context, d time.Duration) bool {
+// sleep waits for d, ctx or Again, and reports whether it was the last.
+func (h *Heartbeat) sleep(ctx context.Context, d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
-		return false
 	case <-t.C:
+	case <-h.again:
 		return true
 	}
+	return false
 }
 
 type view struct {
@@ -156,7 +173,7 @@ func (h *Heartbeat) heartbeat(ctx context.Context) {
 		return
 	}
 	if reply.Status == http.StatusNotFound {
-		h.Logger.Warn("coordinator does not know this node (it restarted?); registering again")
+		h.Logger.Warn("the coordinator does not know this node (it restarted, or another one leads); registering again")
 		h.registered = false
 		return
 	}

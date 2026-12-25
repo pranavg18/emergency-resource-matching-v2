@@ -68,13 +68,60 @@ if grep -En "image:[[:space:]]*emergency/[a-z0-9-]+:" "$rendered" | grep -v ":${
   exit 1
 fi
 
+# A version with one coordinator kept its state on the volume of the claim
+# coordinator-data. The first of the three gets that volume, and with it the
+# record of which storage nodes are up to date. Each step can be repeated.
+if kubectl -n "$NAMESPACE" get deployment coordinator >/dev/null 2>&1; then
+  echo "==> replacing the single coordinator by a group of three"
+  kubectl -n "$NAMESPACE" delete deployment coordinator --cascade=foreground --timeout=120s
+fi
+volume="$(kubectl get pv -o jsonpath='{.items[?(@.spec.claimRef.name=="coordinator-data")].metadata.name}')"
+if [ -n "$volume" ]; then
+  echo "==> giving the coordinator's volume to coordinator-0"
+  kubectl patch pv "$volume" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+  kubectl -n "$NAMESPACE" delete pvc coordinator-data --ignore-not-found --timeout=60s
+  kubectl patch pv "$volume" --type=merge \
+    -p '{"spec":{"claimRef":{"name":"data-coordinator-0","uid":null,"resourceVersion":null}}}'
+fi
+
 echo "==> applying manifests (images :$TAG)"
-kubectl apply -f "$rendered"
+kubectl apply -f "$rendered" -l 'app!=storage-node'
 
 echo "==> restarting workloads so they pick up the new images"
-kubectl -n "$NAMESPACE" rollout restart deployment,statefulset >/dev/null
+kubectl -n "$NAMESPACE" rollout restart deployment >/dev/null
+kubectl -n "$NAMESPACE" rollout restart statefulset rabbitmq coordinator >/dev/null
 kubectl -n "$NAMESPACE" rollout status deployment --timeout=180s
 kubectl -n "$NAMESPACE" rollout status statefulset --timeout=180s
+
+# Every storage node is up, and every shard has both copies up to date.
+storage_ready() {
+  local view
+  view="$(kubectl get --raw "/api/v1/namespaces/$NAMESPACE/services/coordinator:8000/proxy/cluster" 2>/dev/null)" || return 1
+  [ "$(grep -o '"node_id":"[^"]*","url":"[^"]*","state":"UP"' <<<"$view" | wc -l)" -eq 6 ]
+}
+
+wait_for_storage() {
+  for _ in $(seq 60); do
+    if storage_ready; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+# One copy of every shard after the other, so that storage goes on meanwhile.
+for copy in a b; do
+  if kubectl -n "$NAMESPACE" get statefulset storage-s0-b >/dev/null 2>&1 && ! wait_for_storage; then
+    echo "warning: some storage nodes are not up to date; updating anyway, which may interrupt their shards" >&2
+  fi
+  echo "==> updating copy $copy of every shard"
+  kubectl apply -f "$rendered" -l "app=storage-node,copy=$copy"
+  kubectl -n "$NAMESPACE" rollout restart statefulset -l "app=storage-node,copy=$copy" >/dev/null
+  kubectl -n "$NAMESPACE" rollout status statefulset --timeout=180s
+done
+if ! wait_for_storage; then
+  echo "error: the storage nodes are not all up and in sync" >&2
+  false
+fi
 
 echo
 echo "Done. Coordinator view of the cluster:"

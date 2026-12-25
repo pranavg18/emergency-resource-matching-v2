@@ -2,12 +2,12 @@
 
 The coordinator saves each shard's in-sync set (the nodes that hold every
 acknowledged write), so a node that missed writes cannot become primary just
-by registering first. All tests use shard 1 with two nodes.
+by registering first. All tests use shard 1 with two nodes. What happens in a
+group of coordinators is in test_coordinator_group.py.
 """
 
-import json
+import shutil
 import subprocess
-from pathlib import Path
 
 import pytest
 import requests
@@ -36,10 +36,6 @@ def shard(cluster):
 
 def in_sync(cluster, *node_ids):
     return shard(cluster)["in_sync"] == sorted(node_ids)
-
-
-def state_file(cluster) -> Path:
-    return Path(cluster.coordinator.env["DATA_DIR"]) / "in-sync.json"
 
 
 @pytest.fixture
@@ -95,25 +91,12 @@ def test_either_node_may_lead_if_both_were_in_sync(pair):
     assert on_node(pair.nodes["s1-a"]) == '{"n":2}'
 
 
-def test_a_write_is_refused_while_the_in_sync_set_cannot_be_saved(pair):
-    blocker = state_file(pair).with_suffix(".json.tmp")
-    blocker.mkdir()  # the new file cannot be written, whoever runs the tests
-    pair.nodes["s1-b"].kill()
-    response = put(pair, '{"n":1}')  # s1-b misses it, but the saved set still names s1-b
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "STORAGE_UNAVAILABLE"
-
-    blocker.rmdir()
-    assert put(pair, '{"n":2}').status_code == 200
-    assert json.loads(state_file(pair).read_text())["in_sync"][1] == ["s1-a"]
-
-
-def test_deleting_the_state_file_accepts_the_data_that_is_left(pair):
+def test_deleting_the_saved_state_accepts_the_data_that_is_left(pair):
     """The way out if the only up-to-date node is gone for good."""
     make_s1_b_miss_a_write(pair)
     pair.nodes["s1-a"].kill()
     pair.coordinator.stop()
-    state_file(pair).unlink()
+    shutil.rmtree(pair.coordinator.env["DATA_DIR"])
 
     pair.coordinator.start()
     pair.nodes["s1-b"].start()
@@ -121,11 +104,12 @@ def test_deleting_the_state_file_accepts_the_data_that_is_left(pair):
     assert get(pair).json()["value"] == '{"n":1}'
 
 
-@pytest.mark.parametrize("data_dir,message", [(None, "DATA_DIR is required"), ("damaged", "is not valid")])
-def test_the_coordinator_does_not_start_without_a_usable_state(tmp_path, data_dir, message):
+@pytest.mark.parametrize("damaged,message", [
+    (None, "DATA_DIR is required"), ("in-sync.json", "is not valid"), ("raft.db", "opening")])
+def test_the_coordinator_does_not_start_without_a_usable_state(tmp_path, damaged, message):
     env = {"LOG_LEVEL": "INFO"}
-    if data_dir:
-        (tmp_path / "in-sync.json").write_text('{"in_sync": [["s0-a"')
+    if damaged:
+        (tmp_path / damaged).write_text('{"in_sync": [["s0-a"' * 1000)
         env["DATA_DIR"] = str(tmp_path)
     result = subprocess.run(
         _command("coordinator", free_port()), cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=20

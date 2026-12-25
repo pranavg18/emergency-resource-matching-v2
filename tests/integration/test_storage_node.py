@@ -410,6 +410,12 @@ def test_a_replaced_coordinator_is_refused_everywhere(node):
     assert as_coordinator(node, 6, "PUT", f"/internal/data/{KEY}", json={"value": "{}"}).json()["version"] == 2
 
 
+def test_a_new_coordinator_takes_over_with_one_call(node):
+    assert as_coordinator(node, 5, "POST", "/internal/takeover", json={}).status_code == 200
+    assert as_coordinator(node, 4, "POST", "/internal/takeover", json={}).status_code == 409
+    assert as_coordinator(node, 4, "GET", READS[1]).status_code == 409
+
+
 @pytest.mark.parametrize("generation", ["-1", "x", "1.5", str(MAX_INTEGER + 1)])
 def test_a_malformed_generation_is_400(node, generation):
     assert as_coordinator(node, generation, "PUT", f"/internal/data/{KEY}", json={"value": "{}"}).status_code == 400

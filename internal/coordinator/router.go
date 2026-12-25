@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
@@ -20,17 +21,43 @@ import (
 // primary and then its replicas under the shard's lock.
 type Router struct {
 	Metrics *Metrics // may be nil
+	// Confirm returns nil if this coordinator still led when it was called. No
+	// read is answered without it. Writes need none: the storage nodes refuse
+	// those of a coordinator that has been replaced.
+	Confirm func() error
 
 	registry *Registry
 	nodes    *Nodes
 	logger   *slog.Logger
 	locks    []sync.Mutex
+	started  time.Time
 }
 
 // NewRouter returns a router with one lock per shard.
 func NewRouter(registry *Registry, nodes *Nodes, logger *slog.Logger) *Router {
-	return &Router{registry: registry, nodes: nodes, logger: logger,
-		locks: make([]sync.Mutex, registry.ShardCount())}
+	return &Router{registry: registry, nodes: nodes, logger: logger, started: time.Now(),
+		Confirm: func() error { return nil }, locks: make([]sync.Mutex, registry.ShardCount())}
+}
+
+// settling is how long a new leader lets calls wait for the storage nodes.
+// Those it could not tell about itself come back with their next heartbeat.
+const settling = 2500 * time.Millisecond
+
+// settle waits until a shard that has data also has a primary, but only right
+// after a change of leader. Without it, the first calls would fail although the
+// nodes are milliseconds away from registering again.
+func (rt *Router) settle(shard int) {
+	for rt.registry.Expected(shard) && time.Since(rt.started) < settling {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// confirm starts asking whether this coordinator still leads, and returns a
+// function that waits for the answer. The read itself goes on meanwhile.
+func (rt *Router) confirm() func() error {
+	answer := make(chan error, 1)
+	go func() { answer <- rt.Confirm() }()
+	return func() error { return <-answer }
 }
 
 // ShardLock is the shard's write lock. It is not re-entrant: code holding it
@@ -83,6 +110,7 @@ func (rt *Router) Put(ctx context.Context, key, value string, ifVersion *int64) 
 	if ifVersion != nil {
 		body["if_version"] = *ifVersion
 	}
+	rt.settle(shard)
 	lock := rt.ShardLock(shard)
 	lock.Lock()
 	defer lock.Unlock()
@@ -107,6 +135,7 @@ func (rt *Router) Delete(ctx context.Context, key string, ifVersion *int64) (Del
 	if ifVersion != nil {
 		query = url.Values{"if_version": {strconv.FormatInt(*ifVersion, 10)}}
 	}
+	rt.settle(shard)
 	lock := rt.ShardLock(shard)
 	lock.Lock()
 	defer lock.Unlock()
@@ -142,10 +171,17 @@ func (rt *Router) onPrimaryLocked(ctx context.Context, shard int, method, path s
 	body any) (reply nodeReply, writer string, err error) {
 	primary := rt.registry.Primary(shard)
 	if primary == nil {
+		// Perhaps only for this coordinator: the nodes may have a new one.
+		if err := rt.Confirm(); err != nil {
+			return nodeReply{}, "", err
+		}
 		return nodeReply{}, "", unavailable(shard, "no primary is up")
 	}
 	reply, err = rt.nodes.call(ctx, method, primary.URL, path, query, body, NodeCallTimeout)
 	writer = primary.NodeID
+	if errors.Is(err, errReplaced) {
+		return nodeReply{}, "", errNotLeader // nothing was changed
+	}
 	var down *Unreachable
 	if errors.As(err, &down) {
 		rt.registry.MarkDown(primary.NodeID, "primary call failed: "+down.Reason)
@@ -220,11 +256,21 @@ func (rt *Router) readFailed(shard int, node NodeInfo, err error) {
 // Get reads from the primary, then the in-sync replicas. The node's envelope
 // is returned byte for byte.
 func (rt *Router) Get(ctx context.Context, key string) (json.RawMessage, error) {
+	confirmed := rt.confirm()
+	envelope, err := rt.get(ctx, key)
+	if err := confirmed(); err != nil {
+		return nil, err
+	}
+	return envelope, err
+}
+
+func (rt *Router) get(ctx context.Context, key string) (json.RawMessage, error) {
 	shard := shardOf(key)
+	rt.settle(shard)
 	for _, node := range rt.registry.Readable(shard) {
 		reply, err := rt.nodes.call(ctx, http.MethodGet, node.URL, "/internal/data/"+key, nil, nil, NodeCallTimeout)
 		if errors.Is(err, errReplaced) {
-			return nil, err
+			return nil, errNotLeader
 		}
 		if err != nil {
 			rt.readFailed(shard, node, err)

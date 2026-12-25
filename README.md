@@ -5,9 +5,9 @@ A distributed application that accepts emergency requests, registers resources, 
 ## Architecture
 
 - Three Python (Flask) microservices: requests, resources, and matching.
-- A Go storage layer: one coordinator with three shards, each backed by two
-  storage nodes on SQLite (pure-Go driver, so the images are static, 20 to 25 MB).
-  Services reach it only over HTTP.
+- A Go storage layer: three coordinators, of which one leads (elected with Raft),
+  and three shards, each backed by two storage nodes on SQLite (pure-Go driver, so
+  the images are static, 20 to 25 MB). Services reach it only over HTTP.
 - One RabbitMQ instance with durable queues for new requests, retries, released
   units and newly available resources.
 - Docker Compose with nginx for local development.
@@ -29,19 +29,43 @@ sweep repeats it from storage, so it also works while RabbitMQ is down. A reques
 still `PENDING` after five minutes joins them, since its message must be lost or
 far behind.
 
-The coordinator saves which nodes of each shard hold every acknowledged write, so
-a restart never promotes a node that missed some, or one that came back with an
-empty disk: the shard answers 503 until an up-to-date node is back. If its data is
-gone for good, stop the coordinator, delete its volume and start it again. Each
-shard then trusts the first node to register that has data, so do this only while
-every other shard has both nodes up to date (`in_sync` in `/cluster`). Writes that
-only the lost disk had are gone.
+The coordinators remember which nodes of each shard hold every acknowledged write, so
+a node that missed some never leads its shard, nor one that came back with an empty
+disk: the shard answers 503 until an up-to-date node is back. If its data is gone for
+good, stop all coordinators, delete their volumes and start them again. Each shard then
+trusts the first node to register that has data, so do this only while every other
+shard has both nodes up to date (`in_sync` in `/cluster`). Writes that only the lost
+disk had are gone.
 
-A coordinator that was frozen or cut off may not know that another has taken over.
-If both kept working, two callers could be told that they took the same last unit. So
-every coordinator starts with a higher number than the one before and sends it with
-each call. A storage node saves the highest number it has seen, refuses the rest, and
-is used only once it has saved the current one. A coordinator that is refused stops.
+### Three coordinators
+
+One coordinator leads and does all the work. Callers may use any of them: the others
+pass calls on, and let them wait a few seconds while a new leader is elected. The
+group works as long as two of the three are up.
+
+- **Raft holds only what must never be forgotten:** the up-to-date nodes of each shard
+  and who leads. Records go straight from the leader to both nodes of a shard, so a
+  normal write does not wait for Raft.
+- **A replaced leader can do no harm.** It may have been frozen, and not know it. If two
+  leaders worked at once, two callers could both be told that they took the last unit.
+  So every leader has a higher number than the one before and sends it with each call,
+  and a storage node refuses all but the highest it has seen.
+- **Reads are never outdated.** For each read the leader asks another coordinator, while
+  the node answers, whether there has been a new election. This costs about 30% of the
+  highest read rate (6,300 instead of 9,100 per second on a laptop), and writes nothing.
+- **A coordinator that lost its disk joins as a new member.** Under its old name it could
+  help to elect a leader that lacks something it had confirmed.
+
+Requests were created without a break while things were stopped:
+
+| | Requests | Failed | Slowest |
+|---|---|---|---|
+| Leader killed twice, on Compose | 740 | 0 | 3.8 s |
+| Leader's pod deleted three times, on Minikube | 1,885 | 0 | 2.1 s |
+| Every component updated, on Minikube | 3,577 | 0 | 4.4 s |
+
+A coordinator that is frozen rather than gone still accepts connections. Each call that
+goes to it waits up to 5 s, until Kubernetes stops sending it any.
 
 ### Reads as the history grows
 
@@ -175,10 +199,15 @@ alongside `MINIKUBE_PROFILE` to deploy another tag. Shared storage settings come
 from `storage-config`; application settings come from `application-config`.
 `COORDINATOR_URL` is `http://coordinator:8000`.
 
+Run the same script again to update a running cluster. It replaces the coordinators one
+by one, and one copy of every shard after the other, so the API keeps working. An
+installation with a single coordinator becomes a group of three: the first one takes over
+its volume, and with it the record of which storage nodes are up to date.
+
 All microservices listen on port 8000. Ingress forwards `/requests`, `/resources`
-and `/match` without rewriting their paths. RabbitMQ, the coordinator and each
-storage node have their own persistent volume. Readiness checks the coordinator and does not depend
-on RabbitMQ, so an outage can still return a stored request with `queued: false`.
+and `/match` without rewriting their paths. RabbitMQ, each coordinator and each
+storage node have their own persistent volume. Readiness checks the coordinators and does
+not depend on RabbitMQ, so an outage can still return a stored request with `queued: false`.
 
 Open these forwards in **two separate terminals**; the API forward goes through
 the actual Ingress controller, including on Windows with Docker's driver:
@@ -332,3 +361,15 @@ from the recovered node's own storage. `SHARD` may be 0, 1 or 2 (default 1).
 The script uses two temporary request records on that shard and deletes them on
 exit, and if it stops early it scales the node back up. It forwards the
 coordinator on port 18008, so it can run alongside the two forwards above.
+
+### Losing the leading coordinator
+
+The map and `/cluster` show which coordinator leads. Delete its pod while requests are
+being created (`python -m client.load --rate 20 --count 600`):
+
+```bash
+kubectl --context emergency-demo -n emergency delete pod coordinator-0
+```
+
+Another one leads within a second or two, and no request fails. A forward to
+`svc/coordinator` ends if it went to that pod; start it again.

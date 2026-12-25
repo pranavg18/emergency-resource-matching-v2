@@ -3,6 +3,8 @@
 import pytest
 import requests
 
+from tests.integration.conftest import wait_until
+
 
 @pytest.fixture(params=["storage-node", "coordinator"])
 def component(request, start_storage_node, start_coordinator):
@@ -16,6 +18,7 @@ def test_healthz(component):
 
 
 def test_readyz(component):
+    assert wait_until(lambda: requests.get(f"{component.url}/readyz", timeout=2).status_code == 200)
     response = requests.get(f"{component.url}/readyz", timeout=2)
     assert response.status_code == 200
     assert response.json() == {"status": "ready"}
