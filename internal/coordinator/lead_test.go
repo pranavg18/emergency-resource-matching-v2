@@ -1,8 +1,10 @@
 package coordinator
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -36,7 +38,9 @@ func newTestLead(t *testing.T, status func(term uint64) Status) *Lead {
 	for i := range names {
 		cfg := raft.DefaultConfig()
 		cfg.LocalID, cfg.Logger = servers[i].ID, hclog.NewNullLogger()
-		cfg.HeartbeatTimeout, cfg.ElectionTimeout, cfg.LeaderLeaseTimeout = 100*time.Millisecond, 100*time.Millisecond, 50*time.Millisecond
+		// The leader steps down after a pause this long, and then the test fails.
+		const patience = 400 * time.Millisecond
+		cfg.HeartbeatTimeout, cfg.ElectionTimeout, cfg.LeaderLeaseTimeout = patience, patience, patience
 		store := raft.NewInmemStore()
 		snaps := raft.NewInmemSnapshotStore()
 		if err := raft.BootstrapCluster(cfg, store, store, snaps, transports[i], raft.Configuration{Servers: servers}); err != nil {
@@ -86,6 +90,64 @@ func TestConfirmAsksTheOthers(t *testing.T) {
 				t.Errorf("Confirm = %v, want %v", err, test.want)
 			}
 		})
+	}
+}
+
+// One answer of two is enough. The other arrives later, on a connection that is
+// used again.
+func TestConfirmKeepsItsConnections(t *testing.T) {
+	var asked atomic.Int64
+	lead := newTestLead(t, func(term uint64) Status {
+		if asked.Add(1)%2 == 0 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		return Status{Joined: true, Term: term}
+	})
+	var opened atomic.Int64
+	dial := (&net.Dialer{}).DialContext
+	lead.group.client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		opened.Add(1)
+		return dial(ctx, network, address)
+	}
+	for range 100 {
+		if err := lead.Confirm(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := opened.Load(); n > 20 {
+		t.Errorf("%d connections for 100 confirmations", n)
+	}
+}
+
+// A frozen coordinator still takes connections, but never answers.
+func TestAFrozenCoordinatorIsNotAskedAgainAndAgain(t *testing.T) {
+	lead := newTestLead(t, func(term uint64) Status { return Status{Joined: true, Term: term} })
+	frozen, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer frozen.Close()
+	for i, peer := range lead.group.cfg.Peers {
+		if peer.Name != lead.group.cfg.Self.Name {
+			lead.group.cfg.Peers[i].HTTP = frozen.Addr().String()
+			break
+		}
+	}
+	var opened atomic.Int64
+	dial := (&net.Dialer{}).DialContext
+	lead.group.client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address == frozen.Addr().String() {
+			opened.Add(1)
+		}
+		return dial(ctx, network, address)
+	}
+	for range 1000 {
+		if err := lead.Confirm(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := opened.Load(); n > 40 {
+		t.Errorf("%d connections to it for 1000 confirmations", n)
 	}
 }
 
