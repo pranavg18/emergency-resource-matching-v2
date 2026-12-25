@@ -38,6 +38,9 @@ def create_app():
         def sweep(self, publisher):
             pass
 
+        def rematch(self, stopped):
+            pass
+
     class Broker:
         is_open = True
 

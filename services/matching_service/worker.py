@@ -14,6 +14,7 @@ class Worker:
         self.matcher = matcher
         self.settings = Settings.from_env()
         self.stop = threading.Event()
+        self.wake = threading.Event()  # A waiting request may have a unit now.
         self.threads = []
 
     def handle(self, message, release=False):
@@ -102,10 +103,22 @@ class Worker:
                 self.matcher.sweep(publish)
             except Exception as exc:
                 log("sweep_failed", error=type(exc).__name__)
+            self.wake.set()
             self.stop.wait(self.settings.sweep_interval_s)
 
+    def rematcher(self):
+        while not self.stop.is_set():
+            if not self.wake.wait(1):
+                continue  # A signal only sets stop, so look at it every second.
+            self.wake.clear()  # Before the pass: a change during it needs another one.
+            try:
+                self.matcher.rematch(self.stop.is_set)
+            except Exception as exc:
+                log("rematch_failed", error=type(exc).__name__)
+            self.stop.wait(1)  # Changes that come in a burst share the next pass.
+
     def start(self):
-        for target in (self.consume, self.sweeper):
+        for target in (self.consume, self.sweeper, self.rematcher):
             thread = threading.Thread(target=target, name=target.__name__, daemon=True)
             self.threads.append(thread)
             thread.start()

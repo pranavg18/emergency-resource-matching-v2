@@ -24,9 +24,10 @@ class Matcher:
         self.storage = storage
         self.radius = float(radius if radius is not None else Settings.from_env().max_radius_km)
 
-    def ranked(self, value, excluded):
-        candidates = [r["value"] for r in self.storage.scan("resource:", value["type"])]
-        return sorted((r for r in candidates if r["id"] not in excluded
+    def ranked(self, value, excluded, resources=None):
+        if resources is None:
+            resources = [r["value"] for r in self.storage.scan("resource:", value["type"])]
+        return sorted((r for r in resources if r.get("type") == value["type"] and r["id"] not in excluded
                        and r["status"] == "AVAILABLE" and r["availability"] > 0
                        and distance(value["location"], r["location"]) <= self.radius),
                       key=lambda r: (distance(value["location"], r["location"]),
@@ -144,6 +145,39 @@ class Matcher:
             except Conflict:
                 continue
         raise Unavailable("request contention")
+
+    def rematch(self, stopped=lambda: False):
+        """Match UNMATCHED requests that a free unit can serve now, longest wait first.
+
+        This works from storage alone, so it needs no message to have arrived and
+        no broker to be up. Each free unit is offered to one request: the others
+        would search for nothing. The offer reserves nothing; `match` still decides.
+        """
+        waiting = [r["value"] for r in self.storage.scan("request:")
+                   if r["value"].get("status") == "UNMATCHED"]
+        if not waiting:
+            return
+        resources = [r["value"] for r in self.storage.scan("resource:")]
+        # A matcher that died halfway left the unit claimed and the request open.
+        # No free unit shows that, and only finishing the match makes use of it.
+        claimed = {request_id for r in resources
+                   for request_id in r.get("assigned_request_ids", ())}
+        matched = 0
+        for value in sorted(waiting, key=lambda v: (v["created_at"], v["id"])):
+            if stopped():
+                break
+            if value["id"] not in claimed:
+                offers = self.ranked(value, (), resources)
+                if not offers:
+                    continue
+                offers[0]["availability"] -= 1
+            try:
+                matched += self.match(value["id"])["matched"]
+            except APIError as exc:
+                # Closed by now, or busy. It must not hold up the requests behind it.
+                log("rematch_skipped", request_id=value["id"], reason=str(exc))
+        if matched:
+            log("rematched", waiting=len(waiting), matched=matched)
 
     def sweep(self, publisher, age=30):
         for record in self.storage.scan("request:"):
