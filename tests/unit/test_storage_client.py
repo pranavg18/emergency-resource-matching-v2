@@ -8,6 +8,7 @@ import json
 
 import pytest
 import requests
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError, ProtocolError
 
 from common.config import INTERNAL_HTTP_TIMEOUT_S
 from common.core import Unavailable, app_base
@@ -130,6 +131,35 @@ def test_bad_json_and_network_failure_are_503(monkeypatch):
     monkeypatch.setattr(requests, "request", offline)
     with pytest.raises(Unavailable):
         StorageClient().ready()
+
+
+def test_a_refused_connection_is_tried_again_but_a_broken_one_is_not(monkeypatch):
+    """Only a call that never arrived can be repeated without knowing what became of it."""
+    def failing(errors, body):
+        left = list(errors)
+
+        def transport(*args, **kwargs):
+            if left:
+                raise left.pop(0)
+            response = requests.Response()
+            response.status_code, response._content = 200, json.dumps(body).encode()
+            return response
+        monkeypatch.setattr(requests, "request", transport)
+        return left
+
+    refused = requests.ConnectionError(MaxRetryError(None, "/", NewConnectionError(None, "refused")))
+    gone = requests.ConnectTimeout(MaxRetryError(None, "/", ConnectTimeoutError()))
+    failing([refused, gone], {"key": KEY, "version": 1})
+    assert StorageClient().put(KEY, {}, 0)["version"] == 1
+    left = failing([refused] * 9, {})
+    with pytest.raises(Unavailable):
+        StorageClient().ready()
+    assert len(left) == 5
+    for unclear in (requests.ConnectionError(ProtocolError("Connection aborted.")), requests.ReadTimeout()):
+        left = failing([unclear, refused], {})
+        with pytest.raises(Unavailable):
+            StorageClient().put(KEY, {}, 0)
+        assert len(left) == 1
 
 
 def test_put_rejects_mismatched_metadata(monkeypatch):
