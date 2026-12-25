@@ -541,7 +541,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "emergency_shard_ready_copies",
+          "expr": "max by (shard) (emergency_shard_ready_copies)",
           "legendFormat": "shard {{shard}}",
           "instant": true,
           "range": false
@@ -606,7 +606,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (node) (2 * emergency_node_state{state=\"UP\"} or emergency_node_state{state=\"SYNCING\"} or emergency_shard_primary)",
+          "expr": "sum by (node) (max by (node, state) (2 * emergency_node_state{state=\"UP\"} or emergency_node_state{state=\"SYNCING\"}) or max by (node) (emergency_shard_primary))",
           "legendFormat": "{{node}}"
         }
       ],
@@ -878,13 +878,84 @@
       }
     },
     {
+      "id": 24,
+      "type": "state-timeline",
+      "title": "Coordinators",
+      "description": "One of them leads and does all the work. A gap means that it was not running.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 41,
+        "w": 24,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (coordinator) (emergency_coordinator_leader)",
+          "legendFormat": "{{coordinator}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "1": {
+                  "text": "leads",
+                  "color": "blue",
+                  "index": 0
+                },
+                "0": {
+                  "text": "ready to take over",
+                  "color": "green",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 80,
+            "lineWidth": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showValue": "never",
+        "rowHeight": 0.85,
+        "mergeValues": true,
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      }
+    },
+    {
       "id": 20,
       "type": "row",
       "title": "What reads cost",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 41,
+        "y": 46,
         "w": 24,
         "h": 1
       },
@@ -901,7 +972,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 42,
+        "y": 47,
         "w": 8,
         "h": 7
       },
@@ -945,7 +1016,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 42,
+        "y": 47,
         "w": 8,
         "h": 7
       },
@@ -989,7 +1060,7 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 42,
+        "y": 47,
         "w": 8,
         "h": 7
       },

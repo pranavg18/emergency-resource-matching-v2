@@ -1,12 +1,14 @@
 package coordinator
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/hashicorp/raft"
@@ -279,10 +281,13 @@ type coordinatorView struct {
 	Role  string `json:"role"`
 }
 
-// coordinators lists the group. One counts as UP if it answers and is a member.
+// coordinators lists the group. One counts as UP if it answers soon, and is a
+// member.
 func (a *API) coordinators(r *http.Request) []coordinatorView {
+	ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+	defer cancel()
 	up := map[string]bool{a.Config.Self.Name: true}
-	for _, status := range a.Group.askOthers(r.Context()) {
+	for _, status := range a.Group.askOthers(ctx) {
 		up[status.Name] = status.Joined
 	}
 	views := []coordinatorView{}
