@@ -13,14 +13,15 @@ import (
 
 // QuietPaths are polled every few seconds and logged at DEBUG.
 var QuietPaths = map[string]bool{
-	"/healthz": true, "/readyz": true, "/internal/nodes/heartbeat": true, "/internal/stats": true,
+	"/healthz": true, "/readyz": true, "/metrics": true, "/internal/nodes/heartbeat": true, "/internal/stats": true,
 }
 
 // API serves the node's routes.
 type API struct {
-	Config Config
-	Store  *store.Store
-	Syncer *Syncer
+	Config  Config
+	Store   *store.Store
+	Syncer  *Syncer
+	Metrics http.HandlerFunc // serves GET /metrics
 }
 
 // Routes returns the node's router. Wrap it with httpx.Wrap.
@@ -28,6 +29,7 @@ func (a *API) Routes() *httpx.Router {
 	rt := &httpx.Router{}
 	rt.Handle("GET", "/healthz", a.healthz)
 	rt.Handle("GET", "/readyz", a.readyz)
+	rt.Handle("GET", "/metrics", a.Metrics)
 	rt.Handle("PUT", "/internal/data/{key}", a.putData)
 	rt.Handle("GET", "/internal/data/{key}", a.getData)
 	rt.Handle("DELETE", "/internal/data/{key}", a.deleteData)

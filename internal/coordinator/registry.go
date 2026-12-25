@@ -57,6 +57,7 @@ type NodeInfo struct {
 	StoreID       string // identifies the node's database; "" if it did not say
 	MaxVersion    int64
 	LastHeartbeat time.Time // also carries Go's monotonic reading, used for timeouts
+	Downs         int       // times it was marked DOWN
 }
 
 type shardInfo struct {
@@ -69,6 +70,21 @@ type shardInfo struct {
 	// nothing has been acknowledged since. Normal for a new shard, but after a
 	// reset another node may still have data, so that node takes over.
 	provisional bool
+
+	lastPrimary string // the last node that led, even if none does now
+	failovers   int    // times another node took over from it
+}
+
+// lead makes nodeID the primary; "" leaves the shard without one.
+func (s *shardInfo) lead(nodeID string) {
+	s.primary = nodeID
+	if nodeID == "" {
+		return
+	}
+	if s.lastPrimary != "" && s.lastPrimary != nodeID {
+		s.failovers++
+	}
+	s.lastPrimary = nodeID
 }
 
 // holds reports whether node is in the in-sync set with the database that
@@ -81,10 +97,11 @@ func (s *shardInfo) holds(node *NodeInfo) bool {
 
 // ShardView is a copy of one shard's state, safe to read without the lock.
 type ShardView struct {
-	Shard   int
-	Primary string
-	InSync  []string   // sorted
-	Nodes   []NodeInfo // sorted by node id
+	Shard     int
+	Primary   string
+	InSync    []string   // sorted
+	Nodes     []NodeInfo // sorted by node id
+	Failovers int
 }
 
 // StaleNode is a node that has been silent longer than the timeout.
@@ -436,13 +453,14 @@ func (r *Registry) markDownLocked(nodeID string) (changed bool, shard int, prima
 		return false, shard, info.primary
 	}
 	node.State = Down
+	node.Downs++
 	if _, member := info.inSync[nodeID]; member && len(info.inSync) > 1 {
 		delete(info.inSync, nodeID)
 		r.changes++
 	}
 	if info.primary == nodeID {
 		if successor := r.pickPrimaryLocked(info); successor != "" {
-			info.primary = successor
+			info.lead(successor)
 			node.Role = RoleReplica
 		}
 	}
@@ -492,13 +510,13 @@ func (r *Registry) MarkDownIfStale(nodeID string, timeout time.Duration) bool {
 	return changed
 }
 
-// Snapshot copies every shard, for GET /cluster.
+// Snapshot copies every shard, for GET /cluster and GET /metrics.
 func (r *Registry) Snapshot() []ShardView {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	views := make([]ShardView, 0, len(r.shards))
 	for _, info := range r.shards {
-		view := ShardView{Shard: info.shard, Primary: info.primary, InSync: sortedKeys(info.inSync)}
+		view := ShardView{Shard: info.shard, Primary: info.primary, InSync: sortedKeys(info.inSync), Failovers: info.failovers}
 		for _, id := range sortedNodeIDs(info) {
 			view.Nodes = append(view.Nodes, *info.nodes[id])
 		}
@@ -532,7 +550,7 @@ func (r *Registry) admitLocked(info *shardInfo, node *NodeInfo) bool {
 	if len(info.inSync) == 0 || info.holds(node) && !otherUp {
 		info.inSync = map[string]string{node.NodeID: node.StoreID}
 		r.changes++
-		info.primary = node.NodeID
+		info.lead(node.NodeID)
 		node.State, node.Role = Up, RolePrimary
 		for id, other := range info.nodes {
 			if id != node.NodeID {
@@ -547,7 +565,7 @@ func (r *Registry) admitLocked(info *shardInfo, node *NodeInfo) bool {
 	}
 	node.State, node.Role = Syncing, RoleReplica
 	if info.primary == "" || info.primary == node.NodeID {
-		info.primary = r.pickPrimaryLocked(info)
+		info.lead(r.pickPrimaryLocked(info))
 	}
 	return true
 }
