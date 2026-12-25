@@ -246,32 +246,43 @@ function badge(text, colorVar) {
 function renderCluster(data) {
   const box = $("cluster");
   box.replaceChildren();
-  for (const shard of data.shards) {
-    const card = document.createElement("div");
-    card.className = "shard";
-    const head = document.createElement("div");
-    head.className = "shard-head";
-    head.append(`Shard ${shard.shard}`);
-    const info = document.createElement("span");
-    info.className = "muted";
-    info.textContent = shard.primary ? `primary ${shard.primary}` : "no primary";
-    head.append(info);
-    card.append(head);
-    if (shard.nodes.length === 0) card.append("no nodes registered");
-    for (const node of shard.nodes) {
-      const row = document.createElement("div");
-      row.className = "node";
-      const name = document.createElement("span");
-      const inSync = shard.in_sync.includes(node.node_id) ? "" : " · not in sync";
-      name.textContent = `${node.node_id}`;
-      const role = document.createElement("span");
-      role.className = "role";
-      role.textContent = `${node.role}${inSync} · ${node.keys ?? "–"} keys`;
-      row.append(name, role, badge(node.state, NODE_COLORS[node.state] || "--muted"));
-      card.append(row);
-    }
-    box.append(card);
+  if (data.coordinators) { // a version with a single coordinator does not list it
+    const leader = data.coordinators.find((c) => c.role === "leader");
+    box.append(clusterCard("Coordinators", `${leader.name} leads`,
+      data.coordinators.map((c) => ({ name: c.name, about: c.role, state: c.state }))));
   }
+  for (const shard of data.shards) {
+    box.append(clusterCard(`Shard ${shard.shard}`, shard.primary ? `primary ${shard.primary}` : "no primary",
+      shard.nodes.map((node) => {
+        const inSync = shard.in_sync.includes(node.node_id) ? "" : " · not in sync";
+        return { name: node.node_id, about: `${node.role}${inSync} · ${node.keys ?? "–"} keys`, state: node.state };
+      })));
+  }
+}
+
+function clusterCard(title, summary, members) {
+  const card = document.createElement("div");
+  card.className = "shard";
+  const head = document.createElement("div");
+  head.className = "shard-head";
+  const info = document.createElement("span");
+  info.className = "muted";
+  info.textContent = summary;
+  head.append(title, info);
+  card.append(head);
+  if (members.length === 0) card.append("no nodes registered");
+  for (const member of members) {
+    const row = document.createElement("div");
+    row.className = "node";
+    const name = document.createElement("span");
+    name.textContent = member.name;
+    const about = document.createElement("span");
+    about.className = "role";
+    about.textContent = member.about;
+    row.append(name, about, badge(member.state, NODE_COLORS[member.state] || "--muted"));
+    card.append(row);
+  }
+  return card;
 }
 
 // --- Selection and actions --------------------------------------------------
