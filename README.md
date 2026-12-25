@@ -8,7 +8,8 @@ A distributed application that accepts emergency requests, registers resources, 
 - A Go storage layer: one coordinator with three shards, each backed by two
   storage nodes on SQLite (pure-Go driver, so the images are static, about 20 MB).
   Services reach it only over HTTP.
-- One RabbitMQ instance for durable matching and release queues.
+- One RabbitMQ instance with durable queues for new requests, retries, released
+  units and newly available resources.
 - Docker Compose with nginx for local development.
 - Kubernetes on Minikube with an nginx Ingress controller for the demo.
 
@@ -17,6 +18,12 @@ and ID. It records its candidate before reserving a unit with a versioned
 compare-and-set. Request attempt numbers fence stale workers; duplicate delivery
 and release are safe. A sweeper republishes requests after broker outages and
 repairs abandoned claims. Storage errors retry without consuming search attempts.
+
+A request that finds nothing in five searches becomes `UNMATCHED`, which means it
+is still waiting. It is matched when a unit becomes free: a resource is registered,
+gains units or comes back online, or another request closes. The matcher then
+serves the longest wait first. An event starts this within about a second, and every
+sweep repeats it from storage, so it also works while RabbitMQ is down.
 
 The coordinator saves which nodes of each shard hold every acknowledged write, so
 a restart never promotes a node that missed some, or one that came back with an
@@ -199,8 +206,10 @@ python -m client.check
 
 Replace `REQUEST_ID` with the returned ID and wait for `MATCHED` before advancing
 its status. Completion releases the unit asynchronously. Cancellation follows
-the same release path. Use `kubectl -n emergency logs -l app=matching-service
---tail=50` to show consume/ack events and correlation IDs.
+the same release path. To see a request wait, create one with no resource of its
+type nearby, let it become `UNMATCHED` (about 20 seconds), then register one. Use
+`kubectl -n emergency logs -l app=matching-service --tail=50` to show consume/ack
+events and correlation IDs.
 
 Run the repeatable checks:
 
