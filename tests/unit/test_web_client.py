@@ -103,54 +103,98 @@ def test_the_cluster_view_comes_from_the_coordinator():
     assert session.calls[0]["url"] == "http://coordinator.test/cluster"
 
 
-def test_all_requests_are_decoded_newest_first_and_foreign_records_skipped():
-    def record(value):
-        return {"key": "request:x", "value": json.dumps(value) if isinstance(value, dict) else value}
+class Coordinator:
+    """GET /data over a few requests. An old one knows no `newest`, `limit` or `after`."""
 
-    stored = {"records": [
-        record({"id": "old", "location": {"lat": 0, "lon": 0}, "created_at": "2026-11-19T01:00:00.000Z"}),
-        record({"id": "new", "location": {"lat": 0, "lon": 0}, "created_at": "2026-11-19T02:00:00.000Z"}),
-        record({"type": "water", "phase": "left by another tool"}),
-        record("not json at all"),
-    ]}
-    client, session = client_for(FakeResponse(200, stored))
+    def __init__(self, values, old=False, page=3000):
+        self.values, self.old, self.page, self.queries = values, old, page, []
 
-    body = client.get("/api/all-requests").get_json()
+    def get(self, url, *, params, timeout):
+        assert url == "http://coordinator.test/data" and params["prefix"] == "request:"
+        self.queries.append(params)
+        found = [{"key": f"request:{n:04d}", "value": json.dumps(value)} for n, value in enumerate(self.values)
+                 if value.get("status") == params["status"]]
+        if self.old:
+            return FakeResponse(200, {"count": len(found), "records": found})
+        if "newest" in params:
+            total = len(found)
+            found = sorted(found, key=lambda r: json.loads(r["value"])["updated_at"], reverse=True)[:params["newest"]]
+            return FakeResponse(200, {"count": len(found), "total": total, "records": found})
+        found = [record for record in found if record["key"] > params.get("after", "")]
+        more = {"next": found[self.page - 1]["key"]} if len(found) > self.page else {}
+        return FakeResponse(200, {"count": 0, "records": found[:self.page], **more})
 
+
+def stored_request(i, status, hour=0, minute=0):
+    at = f"2026-11-19T{hour:02d}:{minute:02d}:00.000Z"
+    return {"id": i, "status": status, "location": {"lat": 0, "lon": 0}, "created_at": at, "updated_at": at}
+
+
+def all_requests(coordinator, query=""):
+    app = create_app("http://api.test", "http://coordinator.test", session=coordinator)
+    return app.test_client().get("/api/all-requests" + query).get_json()
+
+
+def test_open_requests_are_listed_newest_first_and_closed_ones_only_counted():
+    stored = [stored_request("old", "MATCHED", 1), stored_request("new", "PENDING", 2),
+              {"status": "PENDING", "phase": "left by another tool"},
+              stored_request("done", "COMPLETED", 3), stored_request("dropped", "CANCELLED", 4)]
+    coordinator = Coordinator(stored)
+    body = all_requests(coordinator)
     assert [r["id"] for r in body["requests"]] == ["new", "old"]
-    assert body["count"] == 2 and body["closed_omitted"] == 0
-    assert session.calls[0]["url"] == "http://coordinator.test/data"
-    assert session.calls[0]["params"] == {"prefix": "request:"}
-
-
-def stored_request(i, status, hour):
-    return {"key": "request:x", "value": json.dumps({"id": i, "status": status, "location": {"lat": 0, "lon": 0},
-                                                      "created_at": f"2026-11-19T{hour:02d}:00:00.000Z"})}
+    assert (body["count"], body["open"], body["closed"], body["closed_omitted"]) == (4, 2, 2, 0)
+    # The page asks every two seconds. No read may go through the closed history.
+    assert all(q["newest"] == 1 for q in coordinator.queries if q["status"] in ("COMPLETED", "CANCELLED"))
 
 
 def test_every_open_request_is_listed_however_many_there_are():
-    records = [stored_request(f"open-{n}", "PENDING", n % 24) for n in range(MAX_LISTED_CLOSED + 1)]
-    client, _ = client_for(FakeResponse(200, {"records": records}))
-
-    body = client.get("/api/all-requests").get_json()
-
+    stored = [stored_request(f"open-{n}", "PENDING", n % 24) for n in range(MAX_LISTED_CLOSED + 1)]
+    body = all_requests(Coordinator(stored, page=100))
     assert len(body["requests"]) == body["open"] == body["count"] == MAX_LISTED_CLOSED + 1
-    assert body["closed_omitted"] == 0
 
 
-def test_only_the_oldest_closed_requests_are_left_out():
+@pytest.mark.parametrize("old", [False, True])
+def test_only_the_requests_closed_longest_ago_are_left_out(old):
     # The open request is the oldest record; the newer closed ones exceed the cap.
-    records = [stored_request("old-open", "PENDING", 0)]
-    records += [stored_request(f"closed-{n}", "COMPLETED" if n % 2 else "CANCELLED", 1 + n % 20)
-                for n in range(MAX_LISTED_CLOSED + 10)]
-    client, _ = client_for(FakeResponse(200, {"records": records}))
-
-    body = client.get("/api/all-requests").get_json()
-
-    ids = [r["id"] for r in body["requests"]]
-    assert ids[0] == "old-open" and len(ids) == 1 + MAX_LISTED_CLOSED
-    assert (body["count"], body["open"], body["closed"]) == (MAX_LISTED_CLOSED + 11, 1, MAX_LISTED_CLOSED + 10)
+    count = MAX_LISTED_CLOSED + 10
+    stored = [stored_request("old-open", "PENDING")]
+    stored += [stored_request(f"closed-{n}", "COMPLETED" if n % 2 else "CANCELLED", 1 + n // 60, n % 60)
+               for n in range(count)]
+    body = all_requests(Coordinator(stored, old), "?closed=true")
+    assert [r["id"] for r in body["requests"]] == ["old-open"] + [f"closed-{n}" for n in range(count - 1, 9, -1)]
+    assert (body["count"], body["open"], body["closed"]) == (count + 1, 1, count)
     assert body["closed_omitted"] == 10
+
+
+def test_a_request_that_moves_on_during_the_reads_is_listed_once():
+    request = stored_request("r", "UNMATCHED")
+    coordinator = Coordinator([request])
+    answer = coordinator.get
+
+    def move_after(status, target):
+        def get(url, **kwargs):
+            reply = answer(url, **kwargs)
+            if kwargs["params"]["status"] == status:
+                request["status"] = target
+            return reply
+        return get
+
+    coordinator.get = move_after("UNMATCHED", "MATCHED")
+    body = all_requests(coordinator)
+    assert [r["status"] for r in body["requests"]] == ["MATCHED"] and body["count"] == 1
+    coordinator.get = move_after("MATCHED", "CANCELLED")
+    body = all_requests(coordinator, "?closed=true")
+    assert [r["status"] for r in body["requests"]] == ["CANCELLED"]
+    assert (body["count"], body["open"], body["closed"]) == (1, 0, 1)
+
+
+def test_a_coordinator_error_is_relayed_and_a_missing_one_reported():
+    down = FakeResponse(503, {"error": {"code": "STORAGE_UNAVAILABLE", "message": "shard 1"}})
+    client, _ = client_for(FakeResponse(200, {"records": []}), down)
+    reply = client.get("/api/all-requests")
+    assert reply.status_code == 503 and reply.get_json()["error"]["code"] == "STORAGE_UNAVAILABLE"
+    client, _ = client_for(requests.ConnectionError("refused"))
+    assert client.get("/api/all-requests").status_code == 502
 
 
 def test_match_now_is_forwarded_with_its_empty_json_body():

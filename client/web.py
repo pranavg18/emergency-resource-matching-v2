@@ -8,13 +8,17 @@ and nothing in the cluster or the services changes.
 
   /api/requests, /api/resources, /api/match/...  ->  the public API (--api)
   /api/cluster                                   ->  coordinator /cluster
-  /api/all-requests                              ->  every stored request, read
+  /api/all-requests                              ->  the stored requests: the open
+                                                     ones, a count of the closed
+                                                     ones, and with ?closed=true
+                                                     the newest of those, read
                                                      through the coordinator
 
 The public API has no "list requests" endpoint (only GET /requests/{id}), so
 the map reads the request list from storage through the coordinator, as
 client.check does. That path is read-only; every change goes through the
-services.
+services. The page asks every two seconds, so each read is a lookup by status
+and never goes through the closed history.
 
 Other web pages open in the same browser can also reach this loopback port, so
 the proxy only answers its own page: the Host header must name this machine
@@ -39,9 +43,21 @@ STATIC_DIR = Path(__file__).with_name("web_static")
 PROXIED_PREFIXES = ("requests", "resources", "match")
 UPSTREAM_TIMEOUT_S = 15
 MAX_LISTED_CLOSED = 500  # closed history shown on the map; open requests are never capped
+# A request only ever moves to a later status, so reading them in this order cannot
+# miss one that moves meanwhile. It can see one twice; the later status is right.
+OPEN_STATUSES = ("PENDING", "UNMATCHED", "MATCHED", "IN_PROGRESS")
 CLOSED_STATUSES = ("COMPLETED", "CANCELLED")
+PAGE = 3000  # open requests per read
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+class _Refused(Exception):
+    """The coordinator answered with an error."""
+
+    def __init__(self, reply):
+        super().__init__(reply.status_code)
+        self.reply = reply
 
 
 def _error(status: int, code: str, message: str):
@@ -136,35 +152,56 @@ def create_app(api_url: str = "http://localhost:8088", coordinator_url: str = "h
         return Response(reply.content, status=reply.status_code,
                         headers={"Content-Type": reply.headers.get("Content-Type", "application/json")})
 
+    def stored(status: str, **params) -> tuple:
+        """The requests with one status, and how many there are: more, if `newest` is given."""
+        params = {"prefix": "request:", "status": status, **params}
+        values = []
+        while True:
+            reply = http.get(f"{coordinator_url}/data", params=dict(params), timeout=UPSTREAM_TIMEOUT_S)
+            if reply.status_code != 200:
+                raise _Refused(reply)
+            body = reply.json()
+            for record in body.get("records", []):
+                try:
+                    value = json.loads(record["value"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                # Skip anything that is not a request record (e.g. left by another tool).
+                if (isinstance(value, dict) and isinstance(value.get("id"), str)
+                        and isinstance(value.get("location"), dict)):
+                    values.append(value)
+            if "next" not in body:
+                return values, body.get("total", len(values))
+            params["after"] = body["next"]
+
     @app.get("/api/all-requests")
     def all_requests():
-        """Stored requests read through the coordinator: every open one, then the newest closed ones.
+        """Every open request, then the last closed ones if the page shows those.
 
         Only closed history is capped, so a request that still needs action is
         always on the map and selectable, however many requests exist.
         """
+        listed = MAX_LISTED_CLOSED if request.args.get("closed") == "true" else 0
+        latest, closed, closed_count = {}, [], 0
         try:
-            reply = http.get(f"{coordinator_url}/data", params={"prefix": "request:"}, timeout=UPSTREAM_TIMEOUT_S)
+            for status in OPEN_STATUSES:
+                latest.update((value["id"], value) for value in stored(status, limit=PAGE)[0])
+            for status in CLOSED_STATUSES:
+                values, total = stored(status, newest=listed or 1)  # at least 1, to get the count
+                closed += values
+                closed_count += total
         except requests.RequestException as exc:
             return upstream_unavailable("coordinator", exc)
-        if reply.status_code != 200:
-            return Response(reply.content, status=reply.status_code,
-                            headers={"Content-Type": reply.headers.get("Content-Type", "application/json")})
-        values = []
-        for record in reply.json().get("records", []):
-            try:
-                value = json.loads(record["value"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            # Skip anything that is not a request record (e.g. left by another tool).
-            if isinstance(value, dict) and isinstance(value.get("id"), str) and isinstance(value.get("location"), dict):
-                values.append(value)
-        values.sort(key=lambda v: str(v.get("created_at", "")), reverse=True)
-        open_requests = [v for v in values if v.get("status") not in CLOSED_STATUSES]
-        closed = [v for v in values if v.get("status") in CLOSED_STATUSES]
-        return {"count": len(values), "open": len(open_requests), "closed": len(closed),
-                "requests": open_requests + closed[:MAX_LISTED_CLOSED],
-                "closed_omitted": max(0, len(closed) - MAX_LISTED_CLOSED)}
+        except _Refused as exc:
+            return Response(exc.reply.content, status=exc.reply.status_code,
+                            headers={"Content-Type": exc.reply.headers.get("Content-Type", "application/json")})
+        for value in closed:
+            latest.pop(value["id"], None)
+        open_requests = sorted(latest.values(), key=lambda v: str(v.get("created_at", "")), reverse=True)
+        closed.sort(key=lambda v: str(v.get("updated_at", "")), reverse=True)
+        return {"count": len(open_requests) + closed_count, "open": len(open_requests), "closed": closed_count,
+                "requests": open_requests + closed[:listed],
+                "closed_omitted": max(0, closed_count - listed) if listed else 0}
 
     return app
 
