@@ -14,18 +14,23 @@ class Worker:
         self.matcher = matcher
         self.settings = Settings.from_env()
         self.stop = threading.Event()
+        self.wake = threading.Event()  # A waiting request may have a unit now.
         self.threads = []
 
-    def handle(self, message, release=False):
+    def handle(self, message, event="request.created"):
+        if event == "resource.available":
+            self.wake.set()  # The pass reads storage; the message only says when.
+            return
         if not isinstance(message, dict) or not isinstance(message.get("request_id"), str):
             raise ValueError("invalid message")
         attempt = message.get("attempt", 0)
         if type(attempt) is not int or attempt < 0:
             raise ValueError("invalid attempt")
-        if release:
+        if event == "request.closed":
             if not isinstance(message.get("resource_id"), str):
                 raise ValueError("invalid resource_id")
             self.matcher.release(message["resource_id"], message["request_id"], attempt)
+            self.wake.set()
             return
         try:
             result = self.matcher.match(message["request_id"])
@@ -59,11 +64,13 @@ class Worker:
                     correlation.set(properties.correlation_id or "consumer")
                     log("consume", redelivered=method.redelivered,
                         correlation_id=properties.correlation_id)
-                    if self.stop.wait(self.settings.match_delay_ms / 1000):
+                    event = method.routing_key
+                    delay = 0 if event == "resource.available" else self.settings.match_delay_ms
+                    if self.stop.wait(delay / 1000):
                         conn.close()
                         return
                     try:
-                        self.handle(json.loads(raw), method.routing_key == "request.closed")
+                        self.handle(json.loads(raw), event)
                     except (pika.exceptions.AMQPError, OSError):
                         # Failed retry confirm: leave the original unacked by closing the connection.
                         conn.close()
@@ -84,6 +91,7 @@ class Worker:
 
                 ch.basic_consume("match.requests", callback)
                 ch.basic_consume("match.released", callback)
+                ch.basic_consume("match.available", callback)
                 while conn.is_open and not self.stop.is_set():
                     conn.process_data_events(time_limit=1)
             except (pika.exceptions.AMQPError, OSError) as exc:
@@ -102,10 +110,22 @@ class Worker:
                 self.matcher.sweep(publish)
             except Exception as exc:
                 log("sweep_failed", error=type(exc).__name__)
+            self.wake.set()
             self.stop.wait(self.settings.sweep_interval_s)
 
+    def rematcher(self):
+        while not self.stop.is_set():
+            if not self.wake.wait(1):
+                continue  # A signal only sets stop, so look at it every second.
+            self.wake.clear()  # Before the pass: a change during it needs another one.
+            try:
+                self.matcher.rematch(self.stop.is_set)
+            except Exception as exc:
+                log("rematch_failed", error=type(exc).__name__)
+            self.stop.wait(1)  # Changes that come in a burst share the next pass.
+
     def start(self):
-        for target in (self.consume, self.sweeper):
+        for target in (self.consume, self.sweeper, self.rematcher):
             thread = threading.Thread(target=target, name=target.__name__, daemon=True)
             self.threads.append(thread)
             thread.start()

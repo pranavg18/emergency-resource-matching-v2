@@ -1,19 +1,34 @@
 from common.config import Settings
-from flask import request
+from flask import g, request
 
-from common.core import TYPES, APIError, Conflict, Unavailable, app_base, body, integer, new_record, now
+from common.core import (TYPES, APIError, Conflict, Unavailable, app_base, body, integer, log,
+                         new_record, now)
+from common.messaging import publish
 from common.storage import StorageClient
 
 
-def create_app(storage=None):
+def create_app(storage=None, publisher=None):
     storage = storage or StorageClient()
+    publisher = publisher or publish
     app = app_base("resource-service", storage.ready)
     app.config["SETTINGS"] = Settings.from_env()
+
+    def announce(value):
+        """Tell the matcher that a waiting request may be served now."""
+        if value["status"] != "AVAILABLE":
+            return
+        try:
+            publisher("resource.available", {"resource_id": value["id"],
+                                             "correlation_id": g.correlation_id})
+        except Exception as exc:
+            # The resource is stored, and the matcher's next sweep finds it anyway.
+            log("announce_failed", resource_id=value["id"], error=type(exc).__name__)
 
     @app.post("/resources")
     def create():
         value = new_record(body(), resource=True)
         storage.put("resource:" + value["id"], value, 0)
+        announce(value)
         return value, 201
 
     @app.get("/resources")
@@ -50,9 +65,10 @@ def create_app(storage=None):
             value["updated_at"] = now()
             try:
                 storage.put(record["key"], value, record["version"])
-                return value
             except Conflict:
                 continue
+            announce(value)
+            return value
         raise Unavailable("resource is busy; retry")
 
     return app

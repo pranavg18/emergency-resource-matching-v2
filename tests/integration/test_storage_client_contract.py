@@ -77,7 +77,7 @@ def test_service_lifecycle_through_the_real_storage_layer(cluster):
     storage = StorageClient(cluster.url)
     events = []
     requests_api = request_app(storage, lambda *event: events.append(event)).test_client()
-    resources_api = resource_app(storage).test_client()
+    resources_api = resource_app(storage, lambda *a: None).test_client()
     matcher_app = matching_app(storage)
     matching_api = matcher_app.test_client()
     location = {"lat": 28.61, "lon": 77.20}
