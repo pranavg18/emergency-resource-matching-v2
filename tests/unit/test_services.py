@@ -28,7 +28,7 @@ def test_service_lifecycle_and_release():
     s = FakeStorage()
     events = []
     req = request_app(s, lambda *a: events.append(a)).test_client()
-    res = resource_app(s).test_client()
+    res = resource_app(s, lambda *a: None).test_client()
     match = matching_app(s).test_client()
     r = res.post("/resources", json={"type": "water", "details": "water needed", "location": LOCATION, "availability": 1})
     assert r.status_code == 201
@@ -144,7 +144,7 @@ def test_resource_status_and_offline_release():
     r, q = seed(s, True), seed(s)
     m = Matcher(s)
     m.match(q["id"])
-    c = resource_app(s).test_client()
+    c = resource_app(s, lambda *a: None).test_client()
     path = f"/resources/{r['id']}/status"
     assert_error(c.put(path, json={"status": "AVAILABLE"}), 409, "ILLEGAL_TRANSITION")
     assert_error(c.put(path, json={"availability": -1}), 400, "INVALID_REQUEST")
@@ -235,7 +235,7 @@ def test_manual_resource_update_preserves_racing_claim():
             Matcher(s).claim(r["id"], q["id"], 1)
         return original(key, value, version)
     s.put = race
-    c = resource_app(s).test_client()
+    c = resource_app(s, lambda *a: None).test_client()
     response = c.put(f"/resources/{r['id']}/status", json={"availability": 5})
     assert response.status_code == 200
     assert response.json["availability"] == 5
@@ -245,7 +245,7 @@ def test_manual_resource_update_preserves_racing_claim():
 def test_status_payloads_with_wrong_types_are_validation_errors():
     s = FakeStorage()
     r, q = seed(s, True), seed(s)
-    rc = resource_app(s).test_client()
+    rc = resource_app(s, lambda *a: None).test_client()
     qc = request_app(s, lambda *a: None).test_client()
     assert_error(rc.put(f"/resources/{r['id']}/status", json={"status": []}), 400, "INVALID_REQUEST")
     assert_error(qc.put(f"/requests/{q['id']}/status", json={"status": {}}), 400, "INVALID_REQUEST")

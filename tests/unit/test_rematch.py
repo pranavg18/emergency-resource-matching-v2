@@ -10,14 +10,17 @@ from unittest.mock import Mock
 import pytest
 
 from common.core import Unavailable, new_record
+from common.messaging import topology
 from common.storage import FakeStorage
 from services.matching_service.engine import Matcher
 from services.matching_service.worker import Worker
 from services.request_service.app import create_app as request_app
+from services.resource_service.app import create_app as resource_app
 
 HERE = {"lat": 28.61, "lon": 77.20}
 FAR = {"lat": 12.97, "lon": 77.59}
-QUEUES = {"request.created": "match.requests", "request.closed": "match.released"}
+QUEUES = {"request.created": "match.requests", "request.closed": "match.released",
+          "resource.available": "match.available"}
 
 
 class Broker:
@@ -111,6 +114,33 @@ def test_sweep_matches_a_waiting_request_while_the_broker_is_down(broker, monkey
         resource_id = resource(storage)
         assert until(lambda: request_status(storage, request_id) == "MATCHED")
     assert storage.get("request:" + request_id)["value"]["assigned_resource_id"] == resource_id
+
+
+@pytest.mark.parametrize("change", ["registered", "raised", "online", "released"])
+def test_a_waiting_request_does_not_wait_for_the_next_sweep(broker, monkeypatch, change):
+    storage = FakeStorage()
+    resources = resource_app(storage, broker.publish).test_client()
+    requests = request_app(storage, broker.publish).test_client()
+    if change == "raised":
+        path = f"/resources/{resource(storage, availability=0)}/status"
+        act = lambda: resources.put(path, json={"availability": 1})  # noqa: E731
+    elif change == "online":
+        path = f"/resources/{resource(storage, status='OFFLINE')}/status"
+        act = lambda: resources.put(path, json={"status": "AVAILABLE"})  # noqa: E731
+    elif change == "released":
+        resource(storage)
+        served = waiting(storage)
+        assert Matcher(storage).match(served)["matched"]
+        act = lambda: requests.put(f"/requests/{served}/status", json={"status": "CANCELLED"})  # noqa: E731
+    else:
+        act = lambda: resources.post(  # noqa: E731
+            "/resources", json={"type": "water", "location": HERE, "availability": 1})
+    request_id = waiting(storage)
+    with matching(storage, monkeypatch, sweep_every=3600):
+        time.sleep(1.3)  # Let the sweep at startup finish, so that it cannot do the work.
+        assert request_status(storage, request_id) == "UNMATCHED"
+        assert act().status_code in (200, 201)
+        assert until(lambda: request_status(storage, request_id) == "MATCHED")
 
 
 def test_the_longest_wait_is_served_first(broker, monkeypatch):
@@ -229,3 +259,58 @@ def test_shutdown_stops_between_two_requests():
     matcher.match = shut_down_after_the_first
     matcher.rematch(stop.is_set)
     assert sum(request_status(storage, i) == "MATCHED" for i in ids) == 1
+
+
+def test_a_burst_of_changes_shares_a_few_passes(broker, monkeypatch):
+    matcher = Mock()
+    monkeypatch.setenv("SWEEP_INTERVAL_S", "3600")
+    worker = Worker(matcher)
+    began = time.monotonic()
+    worker.start()
+    for _ in range(200):
+        broker.publish("resource.available", {"resource_id": "r"})
+    assert until(broker.events.empty)
+    time.sleep(1.5)
+    started = time.monotonic()
+    worker.stop.set()  # All that the signal handler does; idle threads must notice.
+    for thread in worker.threads:
+        thread.join(5)
+    assert not any(thread.is_alive() for thread in worker.threads)
+    assert time.monotonic() - started < 4
+    # Passes start at least a second apart, however many events there were.
+    assert 1 <= matcher.rematch.call_count <= time.monotonic() - began + 1
+
+
+def test_resources_are_announced_only_when_they_can_serve():
+    storage, publish = FakeStorage(), Mock()
+    client = resource_app(storage, publish).test_client()
+    body = {"type": "water", "location": HERE}
+    assert client.post("/resources", json={**body, "availability": 0}).status_code == 201
+    publish.assert_not_called()
+    created = client.post("/resources", json={**body, "availability": 2}, headers={"X-Request-ID": "trace"})
+    message = {"resource_id": created.json["id"], "correlation_id": "trace"}
+    publish.assert_called_once_with("resource.available", message)
+    path = f"/resources/{created.json['id']}/status"
+    for payload in ({"status": "OFFLINE"}, {"availability": 0}, {"availability": -1}):
+        client.put(path, json=payload)
+    publish.assert_called_once()
+    client.put(path, json={"availability": 3, "status": "AVAILABLE"})
+    assert publish.call_count == 2
+
+
+def test_a_broker_failure_does_not_fail_the_resource_calls():
+    storage = FakeStorage()
+    client = resource_app(storage, Mock(side_effect=OSError("broker down"))).test_client()
+    created = client.post("/resources", json={"type": "water", "location": HERE, "availability": 1})
+    assert created.status_code == 201
+    reply = client.put(f"/resources/{created.json['id']}/status", json={"availability": 2})
+    assert reply.status_code == 200 and reply.json["availability"] == 2
+
+
+def test_the_event_has_a_durable_queue():
+    channel = Mock()
+    topology(channel)
+    arguments = {"x-dead-letter-exchange": "", "x-dead-letter-routing-key": "match.dead"}
+    channel.queue_declare.assert_any_call(queue="match.available", durable=True, arguments=arguments)
+    channel.queue_bind.assert_any_call(queue="match.available", exchange="emergency",
+                                       routing_key="resource.available")

@@ -75,7 +75,7 @@ def test_timestamp_label_filters_and_noop_status():
     assert storage.get(key) == before
     payload["location"]["label"] += "x"
     assert client.post("/requests", json=payload).json["error"]["code"] == "INVALID_REQUEST"
-    resources = resource_app(storage).test_client()
+    resources = resource_app(storage, lambda *a: None).test_client()
     for query in ["type=unknown", "status=unknown", "type=", "status="]:
         response = resources.get("/resources?" + query)
         assert response.status_code == 400
@@ -103,7 +103,7 @@ def test_match_finalization_stops_after_five_conflicts():
     from services.resource_service.app import create_app as resource_app
     storage = FakeStorage()
     payload = {"type": "water", "location": {"lat": 0, "lon": 0}, "details": "water", "availability": 1}
-    resource_app(storage).test_client().post("/resources", json=payload)
+    resource_app(storage, lambda *a: None).test_client().post("/resources", json=payload)
     created = create_app(storage, lambda *a: None).test_client().post("/requests", json=payload).json
     original = storage.put
     failures = []

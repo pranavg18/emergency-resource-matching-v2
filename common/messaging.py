@@ -26,7 +26,8 @@ def topology(channel):
     channel.exchange_declare(exchange="emergency", exchange_type="direct", durable=True)
     channel.queue_declare(queue="match.dead", durable=True)
     for queue, routing in (("match.requests", "request.created"),
-                           ("match.released", "request.closed")):
+                           ("match.released", "request.closed"),
+                           ("match.available", "resource.available")):
         channel.queue_declare(queue=queue, durable=True,
                               arguments={"x-dead-letter-exchange": "",
                                          "x-dead-letter-routing-key": "match.dead"})
