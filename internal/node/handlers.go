@@ -22,6 +22,7 @@ var QuietPaths = map[string]bool{
 type API struct {
 	Config  Config
 	Store   *store.Store
+	Gate    *Gate
 	Syncer  *Syncer
 	Metrics http.HandlerFunc // serves GET /metrics
 }
@@ -47,11 +48,49 @@ func (a *API) Routes() *httpx.Router {
 // *httpx.Error is logged and becomes a 500.
 func fail(w http.ResponseWriter, r *http.Request, err error) {
 	var apiErr *httpx.Error
-	if !errors.As(err, &apiErr) {
+	var stale *StaleCoordinator
+	if errors.As(err, &stale) {
+		apiErr = httpx.NewError(http.StatusConflict, "STALE_COORDINATOR", "%s", stale.Error())
+		apiErr.Extra = map[string]any{"current_generation": stale.Current}
+	} else if !errors.As(err, &apiErr) {
 		httpx.Logger(r.Context()).Error("unhandled error", "exc", err.Error())
 		apiErr = httpx.Internal()
 	}
 	httpx.WriteError(w, apiErr)
+}
+
+// generation is the calling coordinator's, 0 if the call names none.
+func generation(r *http.Request) (int64, error) {
+	raw := r.Header.Get(contract.GenerationHeader)
+	if raw == "" {
+		return 0, nil
+	}
+	g, ok := httpx.QueryInt(raw)
+	if !ok {
+		return 0, httpx.Invalid("%s must be an integer >= 0", contract.GenerationHeader)
+	}
+	return g, nil
+}
+
+// change runs one change to the records for the coordinator that sent r. The
+// body must have been read by then: see Gate.Change.
+func (a *API) change(r *http.Request, change func() error) error {
+	g, err := generation(r)
+	if err != nil {
+		return err
+	}
+	return a.Gate.Change(g, change)
+}
+
+// mayRead refuses a coordinator that has been replaced: what this node holds
+// may be older than what the new one has acknowledged elsewhere. A call without
+// a generation comes from another node's sync or a person, and is answered.
+func (a *API) mayRead(r *http.Request) error {
+	g, err := generation(r)
+	if err != nil || g == 0 {
+		return err
+	}
+	return a.Gate.Admit(g)
 }
 
 func checkedKey(r *http.Request) (string, error) {
@@ -157,7 +196,8 @@ func (a *API) putData(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
-	rec, err := a.Store.Put(key, value, ifVersion)
+	var rec store.Record
+	err = a.change(r, func() (err error) { rec, err = a.Store.Put(key, value, ifVersion); return err })
 	var vc *store.VersionConflict
 	if errors.As(err, &vc) {
 		fail(w, r, conflict(key, vc))
@@ -185,6 +225,10 @@ func (a *API) getData(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
+	if err := a.mayRead(r); err != nil {
+		fail(w, r, err)
+		return
+	}
 	rec, err := a.Store.Get(key)
 	if err != nil {
 		fail(w, r, err)
@@ -208,7 +252,8 @@ func (a *API) deleteData(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
-	rec, err := a.Store.Delete(key, ifVersion)
+	var rec store.Record
+	err = a.change(r, func() (err error) { rec, err = a.Store.Delete(key, ifVersion); return err })
 	var vc *store.VersionConflict
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -277,7 +322,9 @@ func (a *API) putReplica(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
-	applied, version, err := a.Store.ApplyReplica(rec)
+	var applied bool
+	var version int64
+	err = a.change(r, func() (err error) { applied, version, err = a.Store.ApplyReplica(rec); return err })
 	if err != nil {
 		fail(w, r, err)
 		return
@@ -295,6 +342,10 @@ func (a *API) putReplica(w http.ResponseWriter, r *http.Request) {
 func (a *API) scanData(w http.ResponseWriter, r *http.Request) {
 	q, err := scan.Parse(r)
 	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	if err := a.mayRead(r); err != nil {
 		fail(w, r, err)
 		return
 	}
@@ -349,6 +400,11 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, httpx.Invalid("epoch must be an integer >= 0"))
 		return
 	}
+	g, err := generation(r)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
 	sourceURL = strings.TrimRight(sourceURL, "/")
 	if sourceURL == a.Config.NodeURL {
 		fail(w, r, httpx.Invalid("a node cannot sync from itself"))
@@ -356,7 +412,7 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 	}
 	// The pass carries on if the caller hangs up (see httpx.Wrap); the epoch
 	// fence decides whether its writes may land.
-	result, err := a.Syncer.Run(r.Context(), sourceURL, final, epoch)
+	result, err := a.Syncer.Run(r.Context(), sourceURL, final, Pass{Generation: g, Epoch: epoch})
 	var failed *SyncFailed
 	switch {
 	case errors.As(err, &failed):

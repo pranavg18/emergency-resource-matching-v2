@@ -39,7 +39,7 @@ func callNode(ctx context.Context, client *http.Client, method, base, path strin
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}
-	reply, err := httpx.Call(ctx, client, method, target, body, timeout)
+	reply, err := httpx.Call(ctx, client, method, target, nil, body, timeout)
 	if err != nil {
 		return nodeReply{}, &Unreachable{fmt.Sprintf("%s %s%s: %v", method, base, path, err)}
 	}

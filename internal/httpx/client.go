@@ -32,9 +32,9 @@ type Reply struct {
 }
 
 // Call makes one internal call with its own timeout, sending body as JSON
-// when it is not nil and forwarding the request id from ctx. A network error
+// when it is not nil, header if any, and the request id from ctx. A network error
 // or timeout is returned as an error; any status, including 5xx, is a Reply.
-func Call(ctx context.Context, client *http.Client, method, url string, body any, timeout time.Duration) (Reply, error) {
+func Call(ctx context.Context, client *http.Client, method, url string, header http.Header, body any, timeout time.Duration) (Reply, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var reader io.Reader
@@ -50,6 +50,9 @@ func Call(ctx context.Context, client *http.Client, method, url string, body any
 	req, err := http.NewRequestWithContext(ctx, method, url, reader)
 	if err != nil {
 		return Reply{}, err
+	}
+	for name, values := range header {
+		req.Header[name] = values
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

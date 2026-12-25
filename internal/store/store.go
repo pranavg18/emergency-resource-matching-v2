@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 
 	_ "modernc.org/sqlite" // pure Go, so the image needs no C toolchain
 
@@ -141,6 +142,25 @@ func (s *Store) loadID() error {
 // exists, and a new file gets a new one. A node whose id changed has lost its
 // data, whatever it is called.
 func (s *Store) ID() string { return s.id }
+
+// Generation is the coordinator generation saved last, 0 if none.
+func (s *Store) Generation() (int64, error) {
+	var generation int64
+	err := s.db.QueryRow("SELECT CAST(value AS INTEGER) FROM meta WHERE name = 'generation'").Scan(&generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return generation, err
+}
+
+// SaveGeneration remembers a coordinator generation.
+func (s *Store) SaveGeneration(generation int64) error {
+	return s.write(func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO meta (name, value) VALUES ('generation', ?) "+
+			"ON CONFLICT(name) DO UPDATE SET value = excluded.value", strconv.FormatInt(generation, 10))
+		return err
+	})
+}
 
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }

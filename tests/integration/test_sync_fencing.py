@@ -78,10 +78,11 @@ def sources():
         source.close()
 
 
-def sync_run(node, source, *, final, epoch):
+def sync_run(node, source, *, final, epoch, generation=0):
     return requests.post(
         f"{node.url}/internal/sync/run",
         json={"source_url": source.url, "final": final, "epoch": epoch},
+        headers={"X-Coordinator-Generation": str(generation)},
         timeout=30,
     )
 
@@ -127,6 +128,30 @@ def test_an_older_epoch_is_refused_up_front(start_storage_node, sources):
     stale = sync_run(node, source, final=True, epoch=9)
     assert stale.status_code == 409
     assert stale.json()["error"]["code"] == "SYNC_SUPERSEDED"
+
+
+def test_a_pass_of_a_replaced_coordinator_changes_nothing_more(start_storage_node, sources):
+    node = start_storage_node(node_id="s1-b", shard=1)
+    old = sources('{"v":1}', 1, stall=True)
+    results = {}
+    first = threading.Thread(target=lambda: results.update(first=sync_run(node, old, final=True, epoch=9, generation=1)))
+    first.start()
+    assert old.fetch_started.wait(timeout=10)
+
+    # No newer pass is needed to stop it: any call of the new coordinator does.
+    listing = requests.get(f"{node.url}/internal/data", params={"prefix": "request:"},
+                           headers={"X-Coordinator-Generation": "2"}, timeout=5)
+    assert listing.status_code == 200
+    old.release.set()
+    first.join(timeout=30)
+    assert results["first"].status_code == 409
+    assert results["first"].json()["error"]["code"] == "STALE_COORDINATOR"
+    assert requests.get(f"{node.url}/internal/data/{KEY}", timeout=2).status_code == 404
+
+    # The new one's clock may be behind: its first pass counts all the same.
+    fresh = sources('{"v":2}', 2)
+    assert sync_run(node, fresh, final=True, epoch=1, generation=2).status_code == 200
+    assert row(node)["value"] == '{"v":2}'
 
 
 @pytest.mark.parametrize("epoch", [None, -1, True, "7"])

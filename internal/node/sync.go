@@ -41,7 +41,8 @@ const SourceTimeout = 10 * time.Second
 // makes ever larger. A pass is accepted only if its epoch is the newest this
 // node has seen, and each of its writes happens under the fence's lock after
 // checking that it is still the newest. A superseded pass stops before it
-// touches the store again.
+// touches the store again. Epochs come from the coordinator's clock, so they
+// are compared only between passes of the same coordinator generation.
 
 // ErrSuperseded means a pass with a newer epoch has started.
 var ErrSuperseded = errors.New("superseded")
@@ -51,46 +52,59 @@ type SyncFailed struct{ Reason string }
 
 func (e *SyncFailed) Error() string { return e.Reason }
 
-// Fence tracks the newest sync epoch this node has accepted.
+// Pass identifies one sync pass.
+type Pass struct {
+	Generation int64 // of the coordinator that asked for it
+	Epoch      int64
+}
+
+func (p Pass) before(other Pass) bool {
+	if p.Generation != other.Generation {
+		return p.Generation < other.Generation
+	}
+	return p.Epoch < other.Epoch
+}
+
+// Fence tracks the newest sync pass this node has accepted.
 type Fence struct {
 	mu      sync.Mutex
-	current int64
+	current Pass
 }
 
-// NewFence returns a fence that accepts any epoch >= 0.
-func NewFence() *Fence { return &Fence{current: -1} }
+// NewFence returns a fence that accepts any pass.
+func NewFence() *Fence { return &Fence{current: Pass{Epoch: -1}} }
 
-// Begin accepts epoch unless a newer one has been seen.
-func (f *Fence) Begin(epoch int64) error {
+// Begin accepts a pass unless a newer one has been seen.
+func (f *Fence) Begin(pass Pass) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if epoch < f.current {
-		return fmt.Errorf("%w: epoch %d is older than %d", ErrSuperseded, epoch, f.current)
+	if pass.before(f.current) {
+		return fmt.Errorf("%w: epoch %d is older than %d", ErrSuperseded, pass.Epoch, f.current.Epoch)
 	}
-	f.current = epoch
+	f.current = pass
 	return nil
 }
 
-// Check fails if epoch is no longer the newest.
-func (f *Fence) Check(epoch int64) error {
+// Check fails if pass is no longer the newest.
+func (f *Fence) Check(pass Pass) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.checkLocked(epoch)
+	return f.checkLocked(pass)
 }
 
-func (f *Fence) checkLocked(epoch int64) error {
-	if epoch != f.current {
-		return fmt.Errorf("%w: epoch %d was superseded by %d", ErrSuperseded, epoch, f.current)
+func (f *Fence) checkLocked(pass Pass) error {
+	if pass != f.current {
+		return fmt.Errorf("%w: epoch %d was superseded by %d", ErrSuperseded, pass.Epoch, f.current.Epoch)
 	}
 	return nil
 }
 
-// Holding runs one store mutation only if epoch is still the newest, holding
+// Holding runs one store mutation only if pass is still the newest, holding
 // the fence's lock for its whole duration.
-func (f *Fence) Holding(epoch int64, mutate func() error) error {
+func (f *Fence) Holding(pass Pass, mutate func() error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.checkLocked(epoch); err != nil {
+	if err := f.checkLocked(pass); err != nil {
 		return err
 	}
 	return mutate()
@@ -107,12 +121,13 @@ type SyncResult struct {
 // Syncer runs sync passes against one store.
 type Syncer struct {
 	Store  *store.Store
+	Gate   *Gate
 	Fence  *Fence
 	Client *http.Client
 }
 
 func (s *Syncer) get(ctx context.Context, rawURL string) (httpx.Reply, error) {
-	reply, err := httpx.Call(ctx, s.Client, http.MethodGet, rawURL, nil, SourceTimeout)
+	reply, err := httpx.Call(ctx, s.Client, http.MethodGet, rawURL, nil, nil, SourceTimeout)
 	if err != nil {
 		return reply, &SyncFailed{fmt.Sprintf("GET %s: %v", rawURL, err)}
 	}
@@ -139,10 +154,17 @@ func sameEntry(raw json.RawMessage, local store.DigestEntry, held bool) bool {
 }
 
 // Run makes one pass from sourceURL (no trailing slash).
-func (s *Syncer) Run(ctx context.Context, sourceURL string, final bool, epoch int64) (SyncResult, error) {
-	result := SyncResult{Final: final, Epoch: epoch}
-	if err := s.Fence.Begin(epoch); err != nil {
+func (s *Syncer) Run(ctx context.Context, sourceURL string, final bool, pass Pass) (SyncResult, error) {
+	result := SyncResult{Final: final, Epoch: pass.Epoch}
+	if err := s.Gate.Admit(pass.Generation); err != nil {
 		return result, err
+	}
+	if err := s.Fence.Begin(pass); err != nil {
+		return result, err
+	}
+	// Each row is a change of its own, so a pass never holds up a new coordinator.
+	change := func(mutate func() error) error {
+		return s.Fence.Holding(pass, func() error { return s.Gate.Change(pass.Generation, mutate) })
 	}
 	reply, err := s.get(ctx, sourceURL+"/internal/sync/digest")
 	if err != nil {
@@ -169,7 +191,7 @@ func (s *Syncer) Run(ctx context.Context, sourceURL string, final bool, epoch in
 		if sameEntry(digest.Entries[key], mine, held) {
 			continue
 		}
-		if err := s.Fence.Check(epoch); err != nil { // stop early if a newer pass has started
+		if err := s.Fence.Check(pass); err != nil { // stop early if a newer pass has started
 			return result, err
 		}
 		rowURL := sourceURL + "/internal/data/" + url.PathEscape(key) + "?include_deleted=true"
@@ -187,7 +209,7 @@ func (s *Syncer) Run(ctx context.Context, sourceURL string, final bool, epoch in
 		if err := json.Unmarshal(reply.Body, &row); err != nil {
 			return result, &SyncFailed{fmt.Sprintf("source row for %s is not valid", key)}
 		}
-		err = s.Fence.Holding(epoch, func() error {
+		err = change(func() error {
 			wrote, err := s.Store.Overwrite(row, final)
 			if wrote {
 				result.Copied++
@@ -204,7 +226,7 @@ func (s *Syncer) Run(ctx context.Context, sourceURL string, final bool, epoch in
 			if _, ok := digest.Entries[key]; ok {
 				continue
 			}
-			if err := s.Fence.Holding(epoch, func() error { return s.Store.Remove(key) }); err != nil {
+			if err := change(func() error { return s.Store.Remove(key) }); err != nil {
 				return result, err
 			}
 			result.Deleted++

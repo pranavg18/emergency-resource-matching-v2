@@ -380,6 +380,42 @@ def test_scan_refuses_bad_lookups(node, params):
     assert lookup(node, **params).status_code == 400
 
 
+# --- Coordinator generations --------------------------------------------------
+
+
+def as_coordinator(node, generation, method, path, **kwargs):
+    headers = {} if generation is None else {"X-Coordinator-Generation": str(generation)}
+    return requests.request(method, node.url + path, headers=headers, timeout=5, **kwargs)
+
+
+REPLICA = {"value": "{}", "version": 9, "updated_at": "2026-11-18T09:00:00.000Z"}
+CHANGES = [("PUT", f"/internal/data/{KEY}", {"value": "{}"}), ("DELETE", f"/internal/data/{KEY}", None),
+           ("PUT", f"/internal/replica/{KEY}", REPLICA),
+           ("POST", "/internal/sync/run", {"source_url": "http://127.0.0.1:1", "final": True, "epoch": 2**62})]
+READS = [f"/internal/data/{KEY}", "/internal/data?prefix=request:"]
+
+
+def test_a_replaced_coordinator_is_refused_everywhere(node):
+    assert as_coordinator(node, 5, "PUT", f"/internal/data/{KEY}", json={"value": '{"n":1}'}).status_code == 200
+    assert as_coordinator(node, 6, "GET", READS[0]).status_code == 200  # a read is enough to be known
+    node.restart()
+    replies = [as_coordinator(node, old, method, path, json=body) for old in (5, None) for method, path, body in CHANGES]
+    replies += [as_coordinator(node, 5, "GET", path) for path in READS]
+    for reply in replies:
+        assert reply.status_code == 409, reply.request.url
+        assert reply.json()["error"]["code"] == "STALE_COORDINATOR"
+        assert reply.json()["error"]["current_generation"] == 6
+    # Other nodes sync from this one, and people look into it, without a generation.
+    assert as_coordinator(node, None, "GET", READS[0]).json()["value"] == '{"n":1}'
+    assert as_coordinator(node, 6, "PUT", f"/internal/data/{KEY}", json={"value": "{}"}).json()["version"] == 2
+
+
+@pytest.mark.parametrize("generation", ["-1", "x", "1.5", str(MAX_INTEGER + 1)])
+def test_a_malformed_generation_is_400(node, generation):
+    assert as_coordinator(node, generation, "PUT", f"/internal/data/{KEY}", json={"value": "{}"}).status_code == 400
+    assert as_coordinator(node, generation, "GET", READS[1]).status_code == 400
+
+
 def test_stats(start_storage_node):
     node = start_storage_node(node_id="s2-b", shard=2)
     assert requests.get(f"{node.url}/internal/stats", timeout=2).json() == {
