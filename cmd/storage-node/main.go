@@ -55,17 +55,24 @@ func run(listen string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	generation, err := st.Generation()
+	if err != nil {
+		return err
+	}
+	gate := node.NewGate(generation, st.SaveGeneration)
 	client := httpx.NewClient()
 	set := metrics.New()
 	api := &node.API{
 		Config:  cfg,
 		Store:   st,
+		Gate:    gate,
 		Metrics: set.Handler(),
-		Syncer:  &node.Syncer{Store: st, Fence: node.NewFence(), Client: client},
+		Syncer:  &node.Syncer{Store: st, Gate: gate, Fence: node.NewFence(), Client: client},
 	}
 	heartbeat := &node.Heartbeat{
 		Config:  cfg,
 		Client:  client,
+		Gate:    gate,
 		Logger:  logger,
 		StoreID: st.ID(),
 		MaxVersion: func() (int64, error) {

@@ -54,7 +54,7 @@ type SyncManager struct {
 
 	registry *Registry
 	router   *Router
-	client   *http.Client
+	nodes    *Nodes
 	logger   *slog.Logger
 
 	mu        sync.Mutex
@@ -68,8 +68,8 @@ type SyncManager struct {
 }
 
 // NewSyncManager returns a manager with nothing running.
-func NewSyncManager(registry *Registry, router *Router, client *http.Client, logger *slog.Logger) *SyncManager {
-	m := &SyncManager{registry: registry, router: router, client: client, logger: logger,
+func NewSyncManager(registry *Registry, router *Router, nodes *Nodes, logger *slog.Logger) *SyncManager {
+	m := &SyncManager{registry: registry, router: router, nodes: nodes, logger: logger,
 		running: map[string]bool{}, pending: map[string]bool{}, sleep: time.Sleep}
 	m.attempt = m.attemptOnce
 	return m
@@ -148,7 +148,7 @@ func (m *SyncManager) safeAttempt(nodeID string) (result outcome) {
 
 func (m *SyncManager) pass(nodeURL, sourceURL string, final bool) bool {
 	body := map[string]any{"source_url": sourceURL, "final": final, "epoch": m.NextEpoch()}
-	reply, err := callNode(context.Background(), m.client, http.MethodPost, nodeURL, "/internal/sync/run", nil, body, SyncCallTimeout)
+	reply, err := m.nodes.call(context.Background(), http.MethodPost, nodeURL, "/internal/sync/run", nil, body, SyncCallTimeout)
 	if err != nil {
 		m.logger.Warn(fmt.Sprintf("sync pass (final=%t) failed: %v", final, err))
 		return false

@@ -29,6 +29,10 @@ const MaxInteger = math.MaxInt64
 var keyPattern = regexp.MustCompile(
 	`^(request|resource):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+// GenerationHeader carries the coordinator's generation on every call to a
+// storage node.
+const GenerationHeader = "X-Coordinator-Generation"
+
 // ScanPrefixes are the only prefixes a scan accepts.
 var ScanPrefixes = []string{"request:", "resource:"}
 

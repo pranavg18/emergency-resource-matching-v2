@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestStateFileRoundTrip(t *testing.T) {
@@ -13,7 +14,7 @@ func TestStateFileRoundTrip(t *testing.T) {
 		t.Fatalf("no file: got %v, %v", state, err)
 	}
 	for _, want := range []SavedState{
-		{InSync: [][]string{{"s0-a", "s0-b"}, {"s1-a"}, {}}, Stores: map[string]string{"s0-a": "x", "s0-b": "y"}},
+		{Generation: 7, InSync: [][]string{{"s0-a", "s0-b"}, {"s1-a"}, {}}, Stores: map[string]string{"s0-a": "x", "s0-b": "y"}},
 		{InSync: [][]string{{"s0-b"}, {"s1-a", "s1-b"}, {"s2-a"}}}, // as written before store ids existed
 	} {
 		if err := f.Save(want); err != nil {
@@ -53,5 +54,35 @@ func TestAFailedSaveKeepsTheOldFile(t *testing.T) {
 	}
 	if got, err := f.Load(3); err != nil || !reflect.DeepEqual(*got, old) {
 		t.Fatalf("got %v, %v; want %v", got, err, old)
+	}
+}
+
+func TestEveryStartGetsAHigherGeneration(t *testing.T) {
+	f := StateFile{Path: filepath.Join(t.TempDir(), StateFileName)}
+	clock := time.UnixMilli(1_000)
+	start := func() int64 {
+		t.Helper()
+		r := NewRegistry(3, nil, quiet())
+		r.now = func() time.Time { return clock }
+		state, err := f.Load(3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Restore(state, f.Save)
+		if err := r.Persist(); err != nil {
+			t.Fatal(err)
+		}
+		return r.Generation()
+	}
+	got := []int64{start(), start()} // twice in the same millisecond
+	clock = time.UnixMilli(500)      // the clock was set back
+	got = append(got, start())
+	clock = time.UnixMilli(5_000)
+	if err := os.Remove(f.Path); err != nil { // someone gave up on the saved state
+		t.Fatal(err)
+	}
+	got = append(got, start())
+	if want := []int64{1_000, 1_001, 1_002, 5_000}; !reflect.DeepEqual(got, want) {
+		t.Errorf("generations %v, want %v", got, want)
 	}
 }

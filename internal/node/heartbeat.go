@@ -26,10 +26,14 @@ const (
 //     place, the coordinator.
 //   - A heartbeat answered with 404 means the coordinator restarted and forgot
 //     this node: register again.
+//   - A coordinator takes a node only once the node refuses all earlier ones.
+//     It answers the first registration with its generation; the node saves
+//     that and registers again.
 //   - Any other failure is logged once and retried; the node keeps serving.
 type Heartbeat struct {
 	Config     Config
 	Client     *http.Client
+	Gate       *Gate
 	StoreID    string
 	MaxVersion func() (int64, error)
 	Logger     *slog.Logger
@@ -81,7 +85,7 @@ type view struct {
 }
 
 func (h *Heartbeat) post(ctx context.Context, path string, body any) (httpx.Reply, error) {
-	return httpx.Call(ctx, h.Client, http.MethodPost, h.Config.CoordinatorURL+path, body, callTimeout)
+	return httpx.Call(ctx, h.Client, http.MethodPost, h.Config.CoordinatorURL+path, nil, body, callTimeout)
 }
 
 func (h *Heartbeat) register(ctx context.Context) bool {
@@ -99,10 +103,21 @@ func (h *Heartbeat) register(ctx context.Context) bool {
 		"store_id":    h.StoreID,
 		"max_version": maxVersion,
 	}
-	reply, err := h.post(ctx, "/internal/nodes/register", body)
-	if err != nil {
-		h.failed(fmt.Sprintf("cannot register with coordinator: %v", err))
-		return false
+	var reply httpx.Reply
+	for range 2 {
+		body["generation"] = h.Gate.Current()
+		if reply, err = h.post(ctx, "/internal/nodes/register", body); err != nil {
+			h.failed(fmt.Sprintf("cannot register with coordinator: %v", err))
+			return false
+		}
+		newer, ok := newGeneration(reply)
+		if !ok {
+			break
+		}
+		if err := h.Gate.Admit(newer); err != nil {
+			h.failed(fmt.Sprintf("cannot register with coordinator: %v", err))
+			return false
+		}
 	}
 	if reply.Status != http.StatusOK {
 		h.failed(fmt.Sprintf("registration rejected with %d: %.200s", reply.Status, reply.Body))
@@ -120,6 +135,18 @@ func (h *Heartbeat) register(ctx context.Context) bool {
 	h.recovered()
 	h.updateView(v, "registered")
 	return true
+}
+
+// newGeneration reads a refusal that asks the node to save a generation first.
+func newGeneration(reply httpx.Reply) (int64, bool) {
+	var body struct {
+		Error struct {
+			Code       string `json:"code"`
+			Generation int64  `json:"generation"`
+		} `json:"error"`
+	}
+	ok := reply.Status == http.StatusConflict && json.Unmarshal(reply.Body, &body) == nil && body.Error.Code == "NEW_GENERATION"
+	return body.Error.Generation, ok
 }
 
 func (h *Heartbeat) heartbeat(ctx context.Context) {

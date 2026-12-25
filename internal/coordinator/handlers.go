@@ -3,6 +3,7 @@ package coordinator
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -26,7 +27,7 @@ type API struct {
 	Config   Config
 	Registry *Registry
 	Router   *Router
-	Client   *http.Client
+	Nodes    *Nodes
 	Metrics  http.HandlerFunc // serves GET /metrics
 }
 
@@ -120,6 +121,10 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := a.checkGeneration(r, id, body); err != nil {
+		reply(w, r, nil, err)
+		return
+	}
 	node, err := a.Registry.Register(Registration{
 		NodeID: id, Shard: int(shard), URL: strings.TrimRight(url, "/"), StoreID: storeID, MaxVersion: maxVersion,
 	})
@@ -134,6 +139,29 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 		"role":                  node.Role,
 		"heartbeat_interval_ms": a.Config.HeartbeatIntervalMS,
 	}, err)
+}
+
+// checkGeneration takes a node only if it has saved this coordinator's
+// generation, and so refuses every earlier coordinator. Otherwise one that was
+// replaced without noticing could still write to a node this one relies on.
+func (a *API) checkGeneration(r *http.Request, nodeID string, body httpx.Object) error {
+	if !body.Has("generation") {
+		httpx.Logger(r.Context()).Warn(fmt.Sprintf("node %s runs a version that cannot refuse a replaced coordinator", nodeID))
+		return nil
+	}
+	saved, ok := body.Int("generation", 0)
+	switch {
+	case !ok:
+		return httpx.Invalid("generation must be an integer >= 0")
+	case saved > a.Nodes.Generation:
+		a.Nodes.replaced(fmt.Sprintf("%s has been called by a newer coordinator, generation %d", nodeID, saved))
+		return errReplaced
+	case saved < a.Nodes.Generation:
+		e := httpx.NewError(http.StatusConflict, "NEW_GENERATION", "save this coordinator's generation, then register again")
+		e.Extra = map[string]any{"generation": a.Nodes.Generation}
+		return e
+	}
+	return nil
 }
 
 func (a *API) heartbeat(w http.ResponseWriter, r *http.Request) {
@@ -263,7 +291,7 @@ func (a *API) keyCount(r *http.Request, node NodeInfo) json.RawMessage {
 	if node.State == Down {
 		return null
 	}
-	stats, err := callNode(r.Context(), a.Client, http.MethodGet, node.URL, "/internal/stats", nil, nil, NodeCallTimeout)
+	stats, err := a.Nodes.call(r.Context(), http.MethodGet, node.URL, "/internal/stats", nil, nil, NodeCallTimeout)
 	if err != nil || stats.Status != http.StatusOK {
 		return null
 	}

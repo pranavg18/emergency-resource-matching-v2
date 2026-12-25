@@ -14,6 +14,9 @@ const StateFileName = "in-sync.json"
 
 // SavedState is what the coordinator remembers across restarts.
 type SavedState struct {
+	// Generation of the coordinator that saved this. A file from before
+	// generations has none.
+	Generation int64 `json:"generation,omitempty"`
 	// InSync is each shard's in-sync set, in shard order.
 	InSync [][]string `json:"in_sync"`
 	// Stores is the store id each of those nodes had. A file from before store
@@ -23,7 +26,8 @@ type SavedState struct {
 
 // StateFile keeps a SavedState on disk as readable JSON:
 //
-//	{"in_sync":[["s0-a","s0-b"],["s1-a"],[]],"stores":{"s0-a":"K7…","s0-b":"QX…","s1-a":"3M…"}}
+//	{"generation":1766683519557,"in_sync":[["s0-a","s0-b"],["s1-a"],[]],
+//	 "stores":{"s0-a":"K7…","s0-b":"QX…","s1-a":"3M…"}}
 type StateFile struct{ Path string }
 
 // Load returns the saved state, or nil if there is no file yet. A file that

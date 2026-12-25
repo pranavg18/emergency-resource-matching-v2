@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
 )
 
@@ -26,20 +28,44 @@ type Unreachable struct{ Reason string }
 
 func (e *Unreachable) Error() string { return e.Reason }
 
+// errReplaced means a storage node refused this coordinator because a newer
+// one has called it. The node is healthy, so it must not be marked DOWN, and
+// whatever was being done is the new coordinator's business now.
+var errReplaced = httpx.NewError(http.StatusServiceUnavailable, "STORAGE_UNAVAILABLE",
+	"a newer coordinator has taken over from this one")
+
+// Nodes calls the storage nodes in the name of one coordinator generation.
+type Nodes struct {
+	Client     *http.Client
+	Generation int64 // sent with every call, so that nodes can refuse all but the newest
+	// Replaced is called when a node knows a newer coordinator, perhaps many
+	// times. It must not block. This coordinator can do no more harm by then,
+	// but no good either, so it should stop. May be nil.
+	Replaced func(reason string)
+}
+
+func (n *Nodes) replaced(reason string) {
+	if n.Replaced != nil {
+		n.Replaced(reason)
+	}
+}
+
 type nodeReply struct {
 	Status int
 	Body   map[string]json.RawMessage
 	Raw    []byte
 }
 
-// callNode makes one call to a storage node, forwarding the request id in ctx.
-func callNode(ctx context.Context, client *http.Client, method, base, path string, query url.Values,
+// call makes one call to a storage node, forwarding the request id in ctx. Its
+// error is errReplaced or an *Unreachable.
+func (n *Nodes) call(ctx context.Context, method, base, path string, query url.Values,
 	body any, timeout time.Duration) (nodeReply, error) {
 	target := base + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}
-	reply, err := httpx.Call(ctx, client, method, target, body, timeout)
+	header := http.Header{contract.GenerationHeader: {strconv.FormatInt(n.Generation, 10)}}
+	reply, err := httpx.Call(ctx, n.Client, method, target, header, body, timeout)
 	if err != nil {
 		return nodeReply{}, &Unreachable{fmt.Sprintf("%s %s%s: %v", method, base, path, err)}
 	}
@@ -50,7 +76,14 @@ func callNode(ctx context.Context, client *http.Client, method, base, path strin
 	if json.Unmarshal(reply.Body, &obj) != nil || obj == nil {
 		return nodeReply{}, &Unreachable{fmt.Sprintf("%s %s%s: reply is not a JSON object", method, base, path)}
 	}
-	return nodeReply{Status: reply.Status, Body: obj, Raw: reply.Body}, nil
+	result := nodeReply{Status: reply.Status, Body: obj, Raw: reply.Body}
+	if reply.Status == http.StatusConflict {
+		if refusal := relay(result); refusal.Code == "STALE_COORDINATOR" {
+			n.replaced(fmt.Sprintf("%s refused this coordinator: %s", base, refusal.Message))
+			return nodeReply{}, errReplaced
+		}
+	}
+	return result, nil
 }
 
 // relay passes a node's 4xx error through unchanged, extra fields included.

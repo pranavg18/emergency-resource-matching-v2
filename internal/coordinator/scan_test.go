@@ -46,7 +46,7 @@ func scanCluster(t *testing.T, values map[string]string, wrap func(id string, h 
 		if written < 5 {
 			t.Fatalf("shard %d holds only %d records", shard, written)
 		}
-		server := httptest.NewServer(wrap(id, (&node.API{Store: st}).Routes()))
+		server := httptest.NewServer(wrap(id, (&node.API{Store: st, Gate: node.NewGate(0, st.SaveGeneration)}).Routes()))
 		t.Cleanup(server.Close)
 		if _, err := registry.Register(Registration{NodeID: id, Shard: shard, URL: server.URL}); err != nil {
 			t.Fatal(err)
@@ -55,7 +55,7 @@ func scanCluster(t *testing.T, values map[string]string, wrap func(id string, h 
 			t.Fatalf("%s is not in sync", id)
 		}
 	}
-	return NewRouter(registry, httpx.NewClient(), quiet()), registry
+	return NewRouter(registry, &Nodes{Client: httpx.NewClient()}, quiet()), registry
 }
 
 // old makes a node answer like the version before lookups: it knows only prefix.

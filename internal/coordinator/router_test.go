@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/scan"
 )
 
 const shard1Key = "request:11111111-1111-4111-8111-111111111111"
@@ -33,7 +34,7 @@ func newTestPair(t *testing.T, a, b func(r *Registry) int) (*Router, *Registry) 
 	if !r.MarkInSync("s1-b", "") {
 		t.Fatal("s1-b is not in sync")
 	}
-	return NewRouter(r, httpx.NewClient(), quiet()), r
+	return NewRouter(r, &Nodes{Client: httpx.NewClient()}, quiet()), r
 }
 
 func ok(*Registry) int     { return http.StatusOK }
@@ -90,5 +91,58 @@ func TestAWriteIsNotAcknowledgedWhileTheInSyncSetCannotBeSaved(t *testing.T) {
 	}
 	if len(saved[1]) != 1 || saved[1][0] != "s1-a" {
 		t.Errorf("saved set = %v, want [s1-a]", saved[1])
+	}
+}
+
+// A node that refuses this coordinator is healthy. Marking it DOWN, or trying
+// the next one, would only hide that another coordinator has taken over.
+func TestARefusalStopsTheCoordinatorAndMarksNoNodeDown(t *testing.T) {
+	const stale = `{"error":{"code":"STALE_COORDINATOR","message":"replaced"}}`
+	const fine = `{"version":1,"updated_at":"2026-01-01T00:00:00.000Z","records":[],"key":"k","value":"{}"}`
+	for name, refusing := range map[string]string{"primary": "s1-a", "replica": "s1-b"} {
+		t.Run(name, func(t *testing.T) {
+			r := newTestRegistry(nil)
+			for _, id := range []string{"s1-a", "s1-b"} {
+				node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if id == refusing {
+						w.WriteHeader(http.StatusConflict)
+						_, _ = io.WriteString(w, stale)
+						return
+					}
+					_, _ = io.WriteString(w, fine)
+				}))
+				t.Cleanup(node.Close)
+				if _, err := r.Register(Registration{NodeID: id, Shard: 1, URL: node.URL}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !r.MarkInSync("s1-b", "") {
+				t.Fatal("s1-b is not in sync")
+			}
+			replaced := 0
+			rt := NewRouter(r, &Nodes{Client: httpx.NewClient(), Replaced: func(string) { replaced++ }}, quiet())
+			if _, err := rt.Put(context.Background(), shard1Key, "{}", nil); !errors.Is(err, errReplaced) {
+				t.Errorf("put = %v", err)
+			}
+			if _, err := rt.Delete(context.Background(), shard1Key, nil); !errors.Is(err, errReplaced) {
+				t.Errorf("delete = %v", err)
+			}
+			if name == "primary" {
+				if _, err := rt.Get(context.Background(), shard1Key); !errors.Is(err, errReplaced) {
+					t.Errorf("get = %v", err)
+				}
+				if _, err := rt.scanShard(context.Background(), 1, scan.Query{Prefix: "request:"}); !errors.Is(err, errReplaced) {
+					t.Errorf("scan = %v", err)
+				}
+			}
+			if replaced == 0 {
+				t.Error("the coordinator was not told to stop")
+			}
+			for _, id := range []string{"s1-a", "s1-b"} {
+				if state := r.Node(id).State; state != Up {
+					t.Errorf("%s is %s", id, state)
+				}
+			}
+		})
 	}
 }
