@@ -33,6 +33,8 @@ type Lead struct {
 	mu      sync.Mutex
 	waiting *confirmation // the check that starts next
 	running bool
+
+	asking map[string]chan struct{} // the questions each coordinator has not answered; for check only
 }
 
 // start sets up everything a leading coordinator runs. It knows only what the
@@ -61,7 +63,7 @@ func (l *Lead) start(ctx context.Context, cfg Config, timings *Metrics, logger *
 	context.AfterFunc(ctx, syncer.Stop)
 	for _, url := range l.State.URLs {
 		go func() {
-			if _, err := nodes.call(ctx, http.MethodPost, url, "/internal/takeover", nil, struct{}{}, NodeCallTimeout); err != nil {
+			if _, err := nodes.call(ctx, http.MethodPost, NodeInfo{URL: url}, "/internal/takeover", nil, struct{}{}, NodeCallTimeout); err != nil {
 				logger.Debug(fmt.Sprintf("telling %s about the new leader: %v", url, err))
 			}
 		}()
@@ -172,6 +174,11 @@ func (l *Lead) confirmWaiting() {
 	}
 }
 
+// openQuestions is how many each coordinator may have not answered yet. One that
+// is frozen would otherwise get another for almost every read, each on a
+// connection of its own.
+const openQuestions = 4
+
 func (l *Lead) check() error {
 	servers := l.raft.GetConfiguration().Configuration().Servers
 	voters, agree := 0, 0
@@ -187,9 +194,24 @@ func (l *Lead) check() error {
 			answers <- true // checked at the end
 			continue
 		}
+		peer, _ := l.group.peer(nameOf(server.ID))
+		open := l.asking[peer.Name]
+		if open == nil {
+			open = make(chan struct{}, openQuestions)
+			if l.asking == nil {
+				l.asking = map[string]chan struct{}{}
+			}
+			l.asking[peer.Name] = open
+		}
 		go func() {
-			peer, _ := l.group.peer(nameOf(server.ID))
-			status, err := l.group.ask(ctx, peer)
+			select {
+			case open <- struct{}{}:
+				defer func() { <-open }()
+			case <-ctx.Done():
+				return // the other answers were enough
+			}
+			// Once asked, it is not cancelled: that would cost the connection.
+			status, err := l.group.ask(context.Background(), peer)
 			answers <- err == nil && status.Joined && status.Term <= l.term
 		}()
 	}

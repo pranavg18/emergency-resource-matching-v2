@@ -31,7 +31,9 @@ far behind.
 
 The coordinators remember which nodes of each shard hold every acknowledged write, so
 a node that missed some never leads its shard, nor one that came back with an empty
-disk: the shard answers 503 until an up-to-date node is back. If its data is gone for
+disk: the shard answers 503 until an up-to-date node is back. Each call to a node names
+the disk it is meant for, so an emptied one refuses even if it was back too quickly for
+anyone to notice, and nothing is ever copied from it. If the newest data is gone for
 good, stop all coordinators, delete their volumes and start them again. Each shard then
 trusts the first node to register that has data, so do this only while every other
 shard has both nodes up to date (`in_sync` in `/cluster`). Writes that only the lost
@@ -53,6 +55,11 @@ group works as long as two of the three are up.
 - **Reads are never outdated.** For each read the leader asks another coordinator, while
   the node answers, whether there has been a new election. This costs about 30% of the
   highest read rate (6,300 instead of 9,100 per second on a laptop), and writes nothing.
+- **Nobody is told what could still be undone.** While a write runs, one node of a shard
+  has it and the other may not. If the leader and the first node died now, that write
+  would never have happened. So a read of the same record waits until the write is on
+  every up-to-date node. Such reads, and lookups beside heavy writes, are about 13%
+  slower for it. Other reads and writes are not.
 - **A coordinator that lost its disk joins as a new member.** Under its old name it could
   help to elect a leader that lacks something it had confirmed.
 

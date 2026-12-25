@@ -158,9 +158,9 @@ func (m *SyncManager) safeAttempt(nodeID string) (result outcome) {
 	return m.attempt(nodeID)
 }
 
-func (m *SyncManager) pass(nodeURL, sourceURL string, final bool) bool {
-	body := map[string]any{"source_url": sourceURL, "final": final, "epoch": m.NextEpoch()}
-	reply, err := m.nodes.call(context.Background(), http.MethodPost, nodeURL, "/internal/sync/run", nil, body, SyncCallTimeout)
+func (m *SyncManager) pass(node, source *NodeInfo, final bool) bool {
+	body := map[string]any{"source_url": source.URL, "source_store_id": source.StoreID, "final": final, "epoch": m.NextEpoch()}
+	reply, err := m.nodes.call(context.Background(), http.MethodPost, *node, "/internal/sync/run", nil, body, SyncCallTimeout)
 	if err != nil {
 		m.logger.Warn(fmt.Sprintf("sync pass (final=%t) failed: %v", final, err))
 		return false
@@ -181,7 +181,7 @@ func (m *SyncManager) attemptOnce(nodeID string) outcome {
 	if primary == nil {
 		return retry // nothing to copy from until a primary is up
 	}
-	if !m.pass(node.URL, primary.URL, false) {
+	if !m.pass(node, primary, false) {
 		return retry
 	}
 
@@ -193,10 +193,10 @@ func (m *SyncManager) attemptOnce(nodeID string) outcome {
 		return abandon
 	}
 	current := m.registry.Primary(node.Shard)
-	if current == nil || current.NodeID != primary.NodeID {
+	if current == nil || current.NodeID != primary.NodeID || current.StoreID != primary.StoreID {
 		return retry // the primary changed under us: start over
 	}
-	if !m.pass(node.URL, primary.URL, true) {
+	if !m.pass(node, current, true) {
 		return retry
 	}
 	m.registry.MarkInSync(nodeID, node.StoreID)

@@ -35,16 +35,27 @@ func (a *API) Routes() *httpx.Router {
 	rt.Handle("GET", "/healthz", a.healthz)
 	rt.Handle("GET", "/readyz", a.readyz)
 	rt.Handle("GET", "/metrics", a.Metrics)
-	rt.Handle("PUT", "/internal/data/{key}", a.putData)
-	rt.Handle("GET", "/internal/data/{key}", a.getData)
-	rt.Handle("DELETE", "/internal/data/{key}", a.deleteData)
-	rt.Handle("PUT", "/internal/replica/{key}", a.putReplica)
-	rt.Handle("GET", "/internal/data", a.scanData)
-	rt.Handle("GET", "/internal/sync/digest", a.syncDigest)
-	rt.Handle("POST", "/internal/sync/run", a.syncRun)
-	rt.Handle("GET", "/internal/stats", a.stats)
+	rt.Handle("PUT", "/internal/data/{key}", a.own(a.putData))
+	rt.Handle("GET", "/internal/data/{key}", a.own(a.getData))
+	rt.Handle("DELETE", "/internal/data/{key}", a.own(a.deleteData))
+	rt.Handle("PUT", "/internal/replica/{key}", a.own(a.putReplica))
+	rt.Handle("GET", "/internal/data", a.own(a.scanData))
+	rt.Handle("GET", "/internal/sync/digest", a.own(a.syncDigest))
+	rt.Handle("POST", "/internal/sync/run", a.own(a.syncRun))
+	rt.Handle("GET", "/internal/stats", a.own(a.stats))
 	rt.Handle("POST", "/internal/takeover", a.takeover)
 	return rt
+}
+
+// own refuses a call meant for a database this node does not have.
+func (a *API) own(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if want := r.Header.Get(contract.StoreHeader); want != "" && want != a.Store.ID() {
+			fail(w, r, httpx.NewError(http.StatusConflict, "OTHER_STORE", "this node has another database than %q", want))
+			return
+		}
+		h(w, r)
+	}
 }
 
 // fail writes err as an error response; anything that is not already an
@@ -391,6 +402,13 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, httpx.Invalid("source_url must be an http(s) URL"))
 		return
 	}
+	sourceStore := ""
+	if body.Has("source_store_id") {
+		if sourceStore, ok = body.String("source_store_id"); !ok {
+			fail(w, r, httpx.Invalid("source_store_id must be a string"))
+			return
+		}
+	}
 	final := false
 	if body.Has("final") {
 		if final, ok = body.Bool("final"); !ok {
@@ -415,7 +433,7 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 	}
 	// The pass carries on if the caller hangs up (see httpx.Wrap); the epoch
 	// fence decides whether its writes may land.
-	result, err := a.Syncer.Run(r.Context(), sourceURL, final, Pass{Generation: g, Epoch: epoch})
+	result, err := a.Syncer.Run(r.Context(), Source{URL: sourceURL, StoreID: sourceStore}, final, Pass{Generation: g, Epoch: epoch})
 	var failed *SyncFailed
 	switch {
 	case errors.As(err, &failed):

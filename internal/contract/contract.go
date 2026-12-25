@@ -33,6 +33,11 @@ var keyPattern = regexp.MustCompile(
 // storage node.
 const GenerationHeader = "X-Coordinator-Generation"
 
+// StoreHeader names the database a call to a storage node is meant for. A node
+// can lose its disk and be back at the same address at once, before anyone
+// knows. What it answered then would be wrong, so it refuses such a call.
+const StoreHeader = "X-Store-ID"
+
 // ScanPrefixes are the only prefixes a scan accepts.
 var ScanPrefixes = []string{"request:", "resource:"}
 
