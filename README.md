@@ -17,14 +17,17 @@ A distributed application that accepts emergency requests, registers resources, 
 The matcher ranks eligible resources by distance, available units, creation time
 and ID. It records its candidate before reserving a unit with a versioned
 compare-and-set. Request attempt numbers fence stale workers; duplicate delivery
-and release are safe. A sweeper republishes requests after broker outages and
-repairs abandoned claims. Storage errors retry without consuming search attempts.
+and release are safe. Storage errors retry without consuming search attempts. Every
+30 seconds a sweep republishes requests after broker outages, finishes matches that
+were cut off, and releases abandoned claims.
 
 A request that finds nothing in five searches becomes `UNMATCHED`, which means it
 is still waiting. It is matched when a unit becomes free: a resource is registered,
 gains units or comes back online, or another request closes. The matcher then
 serves the longest wait first. An event starts this within about a second, and every
-sweep repeats it from storage, so it also works while RabbitMQ is down.
+sweep repeats it from storage, so it also works while RabbitMQ is down. A request
+still `PENDING` after five minutes joins them, since its message must be lost or
+far behind.
 
 The coordinator saves which nodes of each shard hold every acknowledged write, so
 a restart never promotes a node that missed some, or one that came back with an
@@ -33,6 +36,31 @@ gone for good, stop the coordinator, delete its volume and start it again. Each
 shard then trusts the first node to register that has data, so do this only while
 every other shard has both nodes up to date (`in_sync` in `/cluster`). Writes that
 only the lost disk had are gone.
+
+### Reads as the history grows
+
+Closed requests are kept, so most of what is stored is history. Each storage node
+indexes its records by the `status` inside their JSON, and SQLite updates the index
+in the same transaction as the record. The matcher and the map look up only the
+requests that are open and the resources that are free. What does need every record,
+such as the sweep's check of all resources, reads it in pages, so no single call takes
+longer the more is stored.
+
+Time for one sweep, on a laptop with 3 shards of 2 nodes and 200 resources:
+
+| Closed requests | Reading everything | With lookups |
+|---|---|---|
+| 10,000 | 157 ms | 8 ms |
+| 100,000 | 1,545 ms | 6 ms |
+| 300,000 | times out | 6 ms |
+
+At 300,000, two matchers and an open map ran for 20 seconds while requests came in.
+Before, every matching pass failed, and healthy nodes were marked DOWN 21 times
+because they were slow to answer. With lookups nothing failed, and creating a request
+took 13 ms (median). The index made no measurable difference to write speed.
+
+A node that rejoins still compares every record with its shard's primary, which holds
+up that shard's writes for about 0.2 s at 100,000 closed requests.
 
 ## Run
 
@@ -214,7 +242,8 @@ kubectl -n monitoring port-forward svc/grafana 3000:3000
 
 Here the primary of shard 1 was stopped under load and started again 16 seconds
 later. Its replica took over, no call failed, and the node caught up when it came
-back. Meanwhile, people waiting for shelter were matched as soon as one opened.
+back. Meanwhile, people waiting for shelter were matched as soon as one opened. A last
+row, not shown here, tracks what the storage reads cost.
 
 Metrics carry routes and types, never ids or locations. Grafana is view-only and
 has no sign-in, so keep it private. On a laptop, running this next to a second
