@@ -14,6 +14,13 @@ from flask import g, has_request_context
 from common.config import INTERNAL_HTTP_TIMEOUT_S, Settings
 from common.core import APIError, Conflict, Unavailable, correlation
 
+PAGE = 3000  # records per call; the coordinator reads a third of them from each shard
+
+
+def selected(record, kind, status):
+    return (kind is None or record["value"].get("type") == kind) and (
+        status is None or record["value"].get("status") == status)
+
 
 class StorageClient:
     def __init__(self, url=None):
@@ -91,16 +98,31 @@ class StorageClient:
             raise Unavailable("invalid storage write response")
         return record
 
-    def scan(self, prefix, kind=None):
-        reply = self.call("GET", "/data", params={"prefix": prefix})
-        if not isinstance(reply.get("records"), list):
-            raise Unavailable("invalid storage scan response")
-        records = [self._record(record) for record in reply["records"]]
-        if any(not record["key"].startswith(prefix) for record in records):
-            raise Unavailable("invalid storage scan response")
-        # Storage treats values as opaque text, so type filtering belongs here.
-        return [record for record in records if not record["deleted"]
-                and (kind is None or record["value"].get("type") == kind)]
+    def scan(self, prefix, kind=None, status=None):
+        """Every live record under `prefix`, or only those of one type and status.
+
+        It reads page by page, so that no call takes longer the more is stored. A
+        record that exists throughout is returned once, as it was when its page was read.
+        """
+        params, found = {"prefix": prefix, "limit": PAGE}, []
+        if kind is not None:
+            params["type"] = kind
+        if status is not None:
+            params["status"] = status
+        while True:
+            reply = self.call("GET", "/data", params=params)
+            if not isinstance(reply.get("records"), list):
+                raise Unavailable("invalid storage scan response")
+            records = [self._record(record) for record in reply["records"]]
+            if any(not record["key"].startswith(prefix) for record in records):
+                raise Unavailable("invalid storage scan response")
+            found += [record for record in records if not record["deleted"] and selected(record, kind, status)]
+            following = reply.get("next")
+            if following is None:
+                return found
+            if not isinstance(following, str) or following <= params.get("after", ""):
+                raise Unavailable("invalid storage scan response")  # It would never end.
+            params["after"] = following
 
     def ready(self):
         self.call("GET", "/readyz")
@@ -129,11 +151,10 @@ class FakeStorage:
             self.records[key] = record
             return copy.deepcopy(record)
 
-    def scan(self, prefix, kind=None):
+    def scan(self, prefix, kind=None, status=None):
         with self.lock:
             return copy.deepcopy([record for key, record in self.records.items()
-                                  if key.startswith(prefix)
-                                  and (kind is None or record["value"].get("type") == kind)])
+                                  if key.startswith(prefix) and selected(record, kind, status)])
 
     def ready(self):
         return True

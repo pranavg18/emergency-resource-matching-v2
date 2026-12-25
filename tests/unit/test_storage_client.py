@@ -11,7 +11,7 @@ import requests
 
 from common.config import INTERNAL_HTTP_TIMEOUT_S
 from common.core import Unavailable, app_base
-from common.storage import StorageClient
+from common.storage import PAGE, StorageClient
 
 KEY = "resource:00000000-0000-0000-0000-000000000001"
 SECOND_KEY = "resource:00000000-0000-0000-0000-000000000002"
@@ -63,6 +63,49 @@ def test_malformed_record_is_unavailable(monkeypatch, body):
 @pytest.mark.parametrize("body", [{}, {"records": {}}, {"records": [None]}])
 def test_malformed_scan_is_unavailable(monkeypatch, body):
     reply(monkeypatch, body)
+    with pytest.raises(Unavailable):
+        StorageClient().scan("resource:")
+
+
+def pages(monkeypatch, *bodies):
+    """Answer each call with the next body, and return the parameters of every call."""
+    sent, bodies = [], iter(bodies)
+
+    def transport(method, url, *, params, **kwargs):
+        sent.append(dict(params))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(next(bodies)).encode()
+        return response
+
+    monkeypatch.setattr(requests, "request", transport)
+    return sent
+
+
+def record(key, **value):
+    return {"key": key, "version": 1, "value": json.dumps(value)}
+
+
+def test_a_scan_reads_page_after_page(monkeypatch):
+    sent = pages(monkeypatch, {"records": [record(KEY)], "next": KEY},
+                 {"records": [], "next": SECOND_KEY}, {"records": [record(SECOND_KEY[:-1] + "3")]})
+    assert [r["key"] for r in StorageClient().scan("resource:")] == [KEY, SECOND_KEY[:-1] + "3"]
+    assert [call.get("after") for call in sent] == [None, KEY, SECOND_KEY]
+    assert all(call["limit"] == PAGE and call["prefix"] == "resource:" for call in sent)
+
+
+def test_a_scan_passes_its_filters_on_and_checks_the_answer(monkeypatch):
+    """A coordinator from before these filters sends more than was asked for."""
+    sent = pages(monkeypatch, {"records": [
+        record(KEY, type="water", status="AVAILABLE"), record(SECOND_KEY, type="water", status="BUSY"),
+        record(SECOND_KEY[:-1] + "3", type="food", status="AVAILABLE")]})
+    assert [r["key"] for r in StorageClient().scan("resource:", "water", "AVAILABLE")] == [KEY]
+    assert sent == [{"prefix": "resource:", "limit": PAGE, "type": "water", "status": "AVAILABLE"}]
+
+
+@pytest.mark.parametrize("following", [KEY, "", 7])
+def test_a_scan_that_would_never_end_is_unavailable(monkeypatch, following):
+    pages(monkeypatch, {"records": [], "next": SECOND_KEY}, {"records": [], "next": following})
     with pytest.raises(Unavailable):
         StorageClient().scan("resource:")
 
