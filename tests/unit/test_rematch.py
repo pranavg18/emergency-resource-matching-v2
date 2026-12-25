@@ -285,6 +285,21 @@ def test_a_request_that_fails_does_not_hold_up_the_others():
     assert [request_status(storage, i) for i in ids] == ["UNMATCHED", "CANCELLED", "MATCHED"]
 
 
+def test_a_damaged_request_does_not_hold_up_the_others():
+    """The queue drops it as a dead letter. The sweep then finds it PENDING for too long."""
+    storage = FakeStorage()
+    resource(storage, availability=2)
+    damaged = waiting(storage, "2026-01-01T00:00:00.000Z", status="PENDING")
+    record = storage.get("request:" + damaged)
+    del record["value"]["location"]
+    storage.put(record["key"], record["value"], record["version"])
+    healthy = waiting(storage)
+    matcher = Matcher(storage)
+    matcher.sweep(Mock())
+    matcher.rematch()
+    assert request_status(storage, healthy) == "MATCHED"
+
+
 def test_shutdown_stops_between_two_requests():
     storage = FakeStorage()
     ids = [waiting(storage) for _ in range(3)]

@@ -174,16 +174,16 @@ class Matcher:
         for value in sorted(waiting, key=lambda v: (v["created_at"], v["id"])):
             if stopped():
                 break
-            offers = self.ranked(value, (), resources)
-            if not offers:
-                continue
-            offers[0]["availability"] -= 1
             try:
+                offers = self.ranked(value, (), resources)
+                if not offers:
+                    continue
+                offers[0]["availability"] -= 1
                 if self.match(value["id"])["matched"]:
                     served[value["type"]] += 1
-            except APIError as exc:
-                # Closed by now, or busy. It must not hold up the requests behind it.
-                log("rematch_skipped", request_id=value["id"], reason=str(exc))
+            except Exception as exc:
+                # Closed by now, busy, or a damaged record. It must not hold up the requests behind it.
+                log("rematch_skipped", request_id=value["id"], error=type(exc).__name__, reason=str(exc))
         return served
 
     def sweep(self, publisher, age=30):
