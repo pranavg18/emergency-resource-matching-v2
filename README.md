@@ -37,6 +37,12 @@ shard then trusts the first node to register that has data, so do this only whil
 every other shard has both nodes up to date (`in_sync` in `/cluster`). Writes that
 only the lost disk had are gone.
 
+A coordinator that was frozen or cut off may not know that another has taken over.
+If both kept working, two callers could be told that they took the same last unit. So
+every coordinator starts with a higher number than the one before and sends it with
+each call. A storage node saves the highest number it has seen, refuses the rest, and
+is used only once it has saved the current one. A coordinator that is refused stops.
+
 ### Reads as the history grows
 
 Closed requests are kept, so most of what is stored is history. Each storage node
