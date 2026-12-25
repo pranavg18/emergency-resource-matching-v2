@@ -90,6 +90,7 @@ def until(condition, timeout=6):
 def waiting(storage, created_at=None, **fields):
     value = new_record({"type": "water", "details": "water needed", "location": HERE, **fields})
     value.update(status="UNMATCHED", queued=True, created_at=created_at or value["created_at"])
+    value.update({name: fields[name] for name in ("status", "queued") if name in fields})
     storage.put("request:" + value["id"], value, 0)
     return value["id"]
 
@@ -167,13 +168,14 @@ def test_two_matchers_never_give_a_unit_out_twice(broker, monkeypatch):
     assert len(matched) == 10
 
 
-def test_a_match_cut_off_halfway_is_finished(broker, monkeypatch):
+@pytest.mark.parametrize("status", ["PENDING", "UNMATCHED"])
+def test_a_match_cut_off_halfway_is_finished(broker, monkeypatch, status):
     """The matcher dies after it takes the last unit and before it saves the match."""
     class Killed(BaseException):
         pass
 
     storage = FakeStorage()
-    request_id, resource_id = waiting(storage), resource(storage)
+    request_id, resource_id = waiting(storage, status=status), resource(storage)
     matcher = Matcher(storage)
     claim = matcher.claim
 
@@ -184,7 +186,7 @@ def test_a_match_cut_off_halfway_is_finished(broker, monkeypatch):
     matcher.claim = die
     with pytest.raises(Killed):
         matcher.match(request_id)
-    assert request_status(storage, request_id) == "UNMATCHED"
+    assert request_status(storage, request_id) == status
     with matching(storage, monkeypatch, sweep_every=1):
         assert until(lambda: request_status(storage, request_id) == "MATCHED")
     value = storage.get("resource:" + resource_id)["value"]
@@ -221,7 +223,20 @@ def test_no_waiting_requests_cost_one_scan():
     resource(storage)
     storage.scan = Mock(wraps=storage.scan)
     Matcher(storage).rematch()
-    storage.scan.assert_called_once_with("request:")
+    storage.scan.assert_called_once_with("request:", status="UNMATCHED")
+
+
+def test_no_pass_reads_closed_requests():
+    storage = FakeStorage()
+    for status in ("PENDING", "UNMATCHED"):
+        waiting(storage, status=status)
+    resource(storage)
+    storage.scan = Mock(wraps=storage.scan)
+    matcher = Matcher(storage)
+    matcher.sweep(Mock())
+    matcher.rematch()
+    reads = [call.kwargs.get("status") for call in storage.scan.call_args_list if call.args == ("request:",)]
+    assert reads == ["PENDING", "UNMATCHED"]
 
 
 def test_a_request_that_fails_does_not_hold_up_the_others():
