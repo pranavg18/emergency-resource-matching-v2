@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/metrics"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/node"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/store"
 )
@@ -55,10 +56,12 @@ func run(listen string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	client := httpx.NewClient()
+	set := metrics.New()
 	api := &node.API{
-		Config: cfg,
-		Store:  st,
-		Syncer: &node.Syncer{Store: st, Fence: node.NewFence(), Client: client},
+		Config:  cfg,
+		Store:   st,
+		Metrics: set.Handler(),
+		Syncer:  &node.Syncer{Store: st, Fence: node.NewFence(), Client: client},
 	}
 	heartbeat := &node.Heartbeat{
 		Config:  cfg,
@@ -72,5 +75,5 @@ func run(listen string) error {
 	}
 	go heartbeat.Run(ctx)
 	logger.Info(fmt.Sprintf("storage node %s (shard %d) started, data in %s", cfg.NodeID, cfg.Shard, dbPath))
-	return httpx.Serve(ctx, listen, httpx.Wrap(api.Routes(), logger, node.QuietPaths), logger)
+	return httpx.Serve(ctx, listen, httpx.Wrap(api.Routes(), logger, node.QuietPaths, set.ObserveHTTP), logger)
 }

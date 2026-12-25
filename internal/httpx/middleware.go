@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"time"
 )
 
 // RequestIDHeader carries the correlation id between components.
@@ -68,16 +69,22 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 	return s.ResponseWriter.Write(b)
 }
 
+// Observer is told about an answered request. route is the pattern that
+// matched, or "" if none did.
+type Observer func(method, route string, status int, took time.Duration)
+
 // Wrap adds what every route needs: the request id (taken from the header or
 // generated, and echoed on the response), a log line per request (DEBUG for
-// the paths in quiet, INFO otherwise), and a JSON 500 for a panic.
+// the paths in quiet, INFO otherwise), and a JSON 500 for a panic. observe,
+// if not nil, is told about every request except those in quiet.
 //
 // A handler runs to the end even if its caller hangs up: net/http would cancel
 // the request's context, and with it every call made on the request's behalf.
 // The coordinator would then take healthy nodes for failed ones, and could
 // leave a write on the primary only. Those calls have their own timeouts.
-func Wrap(h http.Handler, base *slog.Logger, quiet map[string]bool) http.Handler {
+func Wrap(h http.Handler, base *slog.Logger, quiet map[string]bool, observe Observer) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
 		id := r.Header.Get(RequestIDHeader)
 		if id == "" {
 			id = NewRequestID()
@@ -99,6 +106,8 @@ func Wrap(h http.Handler, base *slog.Logger, quiet map[string]bool) http.Handler
 			level := slog.LevelInfo
 			if quiet[r.URL.Path] {
 				level = slog.LevelDebug
+			} else if observe != nil {
+				observe(r.Method, r.Pattern, rec.status, time.Since(started))
 			}
 			Logger(ctx).Log(ctx, level, fmt.Sprintf("%s %s -> %d", r.Method, r.URL.Path, rec.status))
 		}()

@@ -30,7 +30,7 @@ func newTestCluster(t *testing.T) (http.Handler, *Registry) {
 	}
 	client := httpx.NewClient()
 	api := &API{Registry: registry, Router: NewRouter(registry, client, quiet()), Client: client}
-	return httpx.Wrap(api.Routes(), quiet(), QuietPaths), registry
+	return httpx.Wrap(api.Routes(), quiet(), QuietPaths, nil), registry
 }
 
 // A call cut short because the caller left says nothing about the node, so it

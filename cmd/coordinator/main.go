@@ -20,6 +20,7 @@ import (
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/coordinator"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/metrics"
 )
 
 func main() {
@@ -57,6 +58,9 @@ func run(listen string) error {
 	}
 	router := coordinator.NewRouter(registry, client, logger)
 	syncer = coordinator.NewSyncManager(registry, router, client, logger)
+	timings := coordinator.NewMetrics()
+	router.Metrics, syncer.Metrics = timings, timings
+	set := metrics.New(registry, timings)
 	detector := &coordinator.FailureDetector{
 		Registry:    registry,
 		Router:      router,
@@ -67,9 +71,9 @@ func run(listen string) error {
 	}
 	go detector.Run(ctx)
 
-	api := &coordinator.API{Config: cfg, Registry: registry, Router: router, Client: client}
+	api := &coordinator.API{Config: cfg, Registry: registry, Router: router, Client: client, Metrics: set.Handler()}
 	logger.Info("coordinator started")
-	return httpx.Serve(ctx, listen, httpx.Wrap(api.Routes(), logger, coordinator.QuietPaths), logger)
+	return httpx.Serve(ctx, listen, httpx.Wrap(api.Routes(), logger, coordinator.QuietPaths, set.ObserveHTTP), logger)
 }
 
 // restore gives the registry the in-sync sets the last process saved in

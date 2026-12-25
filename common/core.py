@@ -9,7 +9,10 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 
 from flask import Flask, g, jsonify, request
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from werkzeug.exceptions import HTTPException
+
+from common import metrics
 
 TYPES = {"water", "food", "medicine", "transportation", "shelter"}
 correlation = ContextVar("correlation_id", default="background")
@@ -122,10 +125,13 @@ def app_base(name, readiness=None):
     @app.after_request
     def after(response):
         response.headers["X-Request-ID"] = g.correlation_id
-        if request.path not in {"/healthz", "/readyz"}:
+        if request.path not in {"/healthz", "/readyz", "/metrics"}:
+            seconds = time.monotonic() - g.started
+            metrics.observe_http(request.method, request.url_rule and request.url_rule.rule,
+                                 response.status_code, seconds)
             log("http", service=name, method=request.method, path=request.path,
                 status=response.status_code, correlation_id=g.correlation_id,
-                duration_ms=round((time.monotonic() - g.started) * 1000, 2))
+                duration_ms=round(seconds * 1000, 2))
         return response
 
     @app.errorhandler(APIError)
@@ -153,5 +159,9 @@ def app_base(name, readiness=None):
         if readiness:
             readiness()
         return {"status": "ready"}
+
+    @app.get("/metrics")
+    def prometheus():
+        return generate_latest(), {"Content-Type": CONTENT_TYPE_LATEST}
 
     return app

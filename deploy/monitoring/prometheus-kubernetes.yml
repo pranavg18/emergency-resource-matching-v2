@@ -1,0 +1,22 @@
+# Kubernetes: ask the API server for the pods, so every replica is read.
+global:
+  scrape_interval: 5s  # a failover takes about 6 s; the default minute would miss it
+scrape_configs:
+  - job_name: pods
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: {names: [emergency]}
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app, __meta_kubernetes_pod_container_port_number]
+        regex: (request-service|resource-service|matching-service|coordinator);8000|storage-node;8080
+        action: keep
+      # A finished or failed pod keeps its entry, but has nothing to read.
+      - {source_labels: [__meta_kubernetes_pod_phase], regex: Succeeded|Failed, action: drop}
+      - {source_labels: [__meta_kubernetes_pod_label_app], target_label: service}
+      - {source_labels: [__meta_kubernetes_pod_name], target_label: instance}
+  - job_name: rabbitmq
+    metrics_path: /metrics/detailed
+    params: {family: [queue_coarse_metrics, queue_consumer_count]}
+    static_configs:
+      - targets: [rabbitmq.emergency.svc:15692]
+        labels: {service: rabbitmq}

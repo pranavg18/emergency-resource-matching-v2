@@ -50,6 +50,8 @@ const (
 // dropped: it is recorded as pending, and the worker checks for it in the same
 // locked step in which it would otherwise exit.
 type SyncManager struct {
+	Metrics *Metrics // may be nil
+
 	registry *Registry
 	router   *Router
 	client   *http.Client
@@ -116,7 +118,7 @@ func (m *SyncManager) finish(nodeID string) bool {
 }
 
 func (m *SyncManager) run(nodeID string) {
-	backoff := syncFirstBackoff
+	backoff, started := syncFirstBackoff, time.Now()
 	for {
 		result := m.safeAttempt(nodeID)
 		if result == retry {
@@ -124,10 +126,13 @@ func (m *SyncManager) run(nodeID string) {
 			backoff = min(backoff*2, syncMaxBackoff)
 			continue
 		}
+		if m.Metrics != nil && result == done {
+			m.Metrics.synced(m.registry.Node(nodeID).Shard, time.Since(started))
+		}
 		if !m.finish(nodeID) {
 			return
 		}
-		backoff = syncFirstBackoff
+		backoff, started = syncFirstBackoff, time.Now()
 	}
 }
 

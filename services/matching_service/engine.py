@@ -1,9 +1,11 @@
 import math
+from collections import Counter
 from enum import Enum
 from datetime import datetime, timezone
 
+from common import metrics
 from common.config import Settings
-from common.core import APIError, CLOSED, OPEN, Conflict, Unavailable, log, now
+from common.core import APIError, CLOSED, OPEN, TYPES, Conflict, Unavailable, log, now
 
 
 class ClaimResult(Enum):
@@ -121,6 +123,7 @@ class Matcher:
                 current.update(status="MATCHED", assigned_resource_id=candidate, updated_at=now())
                 try:
                     self.storage.put(key, current, fresh["version"])
+                    metrics.matched(current)  # Only the worker that saves it gets here.
                     return self.result(current)
                 except Conflict:
                     continue
@@ -155,14 +158,20 @@ class Matcher:
         """
         waiting = [r["value"] for r in self.storage.scan("request:")
                    if r["value"].get("status") == "UNMATCHED"]
-        if not waiting:
-            return
+        served = self.serve(waiting, stopped) if waiting else Counter()
+        for kind in TYPES:
+            metrics.WAITING.labels(kind).set(sum(v["type"] == kind for v in waiting) - served[kind])
+        if served:
+            log("rematched", waiting=len(waiting), matched=served.total())
+
+    def serve(self, waiting, stopped):
+        """The part of `rematch` that does the matching: how many it matched, by type."""
         resources = [r["value"] for r in self.storage.scan("resource:")]
         # A matcher that died halfway left the unit claimed and the request open.
         # No free unit shows that, and only finishing the match makes use of it.
         claimed = {request_id for r in resources
                    for request_id in r.get("assigned_request_ids", ())}
-        matched = 0
+        served = Counter()
         for value in sorted(waiting, key=lambda v: (v["created_at"], v["id"])):
             if stopped():
                 break
@@ -172,12 +181,12 @@ class Matcher:
                     continue
                 offers[0]["availability"] -= 1
             try:
-                matched += self.match(value["id"])["matched"]
+                if self.match(value["id"])["matched"]:
+                    served[value["type"]] += 1
             except APIError as exc:
                 # Closed by now, or busy. It must not hold up the requests behind it.
                 log("rematch_skipped", request_id=value["id"], reason=str(exc))
-        if matched:
-            log("rematched", waiting=len(waiting), matched=matched)
+        return served
 
     def sweep(self, publisher, age=30):
         for record in self.storage.scan("request:"):

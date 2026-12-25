@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
@@ -21,6 +22,8 @@ import (
 // shard in parallel and fails as a whole (503) if any shard cannot answer,
 // rather than return a silently partial list.
 type Router struct {
+	Metrics *Metrics // may be nil
+
 	registry *Registry
 	client   *http.Client
 	logger   *slog.Logger
@@ -241,6 +244,7 @@ type ScanResult struct {
 // Scan asks one readable node of every shard, in parallel, for the live
 // records under prefix, then keeps those that pass filters.
 func (rt *Router) Scan(ctx context.Context, prefix string, filters map[string]string) (ScanResult, error) {
+	started := time.Now()
 	n := rt.registry.ShardCount()
 	results := make([][]json.RawMessage, n)
 	errs := make([]error, n)
@@ -253,11 +257,12 @@ func (rt *Router) Scan(ctx context.Context, prefix string, filters map[string]st
 		}()
 	}
 	wg.Wait()
-	result := ScanResult{Records: []json.RawMessage{}}
+	result, read := ScanResult{Records: []json.RawMessage{}}, 0
 	for shard := 0; shard < n; shard++ {
 		if errs[shard] != nil {
 			return ScanResult{}, errs[shard]
 		}
+		read += len(results[shard])
 		for _, record := range results[shard] {
 			if matches(record, filters) {
 				result.Records = append(result.Records, record)
@@ -265,6 +270,7 @@ func (rt *Router) Scan(ctx context.Context, prefix string, filters map[string]st
 		}
 	}
 	result.Count = len(result.Records)
+	rt.Metrics.scanned(prefix, read, time.Since(started))
 	return result, nil
 }
 

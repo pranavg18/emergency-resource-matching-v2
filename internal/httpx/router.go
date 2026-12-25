@@ -17,6 +17,7 @@ type Router struct {
 }
 
 type route struct {
+	pattern  string
 	segments []string
 	handlers map[string]http.HandlerFunc
 }
@@ -30,7 +31,7 @@ func (rt *Router) Handle(method, pattern string, h http.HandlerFunc) {
 			return
 		}
 	}
-	rt.routes = append(rt.routes, &route{segments: segments, handlers: map[string]http.HandlerFunc{method: h}})
+	rt.routes = append(rt.routes, &route{pattern: pattern, segments: segments, handlers: map[string]http.HandlerFunc{method: h}})
 }
 
 func equalSegments(a, b []string) bool {
@@ -52,6 +53,7 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
+		r.Pattern = route.pattern
 		for name, value := range values {
 			r.SetPathValue(name, value)
 		}

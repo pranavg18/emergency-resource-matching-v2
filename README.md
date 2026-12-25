@@ -6,12 +6,13 @@ A distributed application that accepts emergency requests, registers resources, 
 
 - Three Python (Flask) microservices: requests, resources, and matching.
 - A Go storage layer: one coordinator with three shards, each backed by two
-  storage nodes on SQLite (pure-Go driver, so the images are static, about 20 MB).
+  storage nodes on SQLite (pure-Go driver, so the images are static, 20 to 25 MB).
   Services reach it only over HTTP.
 - One RabbitMQ instance with durable queues for new requests, retries, released
   units and newly available resources.
 - Docker Compose with nginx for local development.
 - Kubernetes on Minikube with an nginx Ingress controller for the demo.
+- Optional Prometheus and Grafana, with one dashboard for the whole system.
 
 The matcher ranks eligible resources by distance, available units, creation time
 and ID. It records its candidate before reserving a unit with a versioned
@@ -188,6 +189,37 @@ page, so other sites open in the browser cannot use it. Use `--api`,
 `--coordinator` and `--port` for other addresses. The map uses
 [Leaflet](https://leafletjs.com) with OpenStreetMap tiles, both loaded over the
 internet.
+
+## Monitoring
+
+Every component serves Prometheus metrics at `/metrics`, inside the cluster only.
+Prometheus and Grafana are optional:
+
+```bash
+docker compose --profile monitoring up -d --build
+```
+
+Open `http://localhost:3000`. `docker compose stop grafana prometheus` stops only
+these two; `docker compose --profile monitoring down` stops everything. On
+Kubernetes, after deploying the application:
+
+```bash
+kubectl apply -k deploy/monitoring
+kubectl -n monitoring port-forward svc/grafana 3000:3000
+```
+
+`kubectl delete -k deploy/monitoring` removes them again, with their history.
+
+![The dashboard during a storage failover](deploy/monitoring/dashboard.png)
+
+Here the primary of shard 1 was stopped under load and started again 16 seconds
+later. Its replica took over, no call failed, and the node caught up when it came
+back. Meanwhile, people waiting for shelter were matched as soon as one opened.
+
+Metrics carry routes and types, never ids or locations. Grafana is view-only and
+has no sign-in, so keep it private. On a laptop, running this next to a second
+cluster can stall the whole machine for a few seconds. Nodes then miss heartbeats,
+are marked DOWN, and return on their own.
 
 ## Demo runbook
 

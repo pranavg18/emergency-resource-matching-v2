@@ -17,7 +17,7 @@ const MaxNodeIDLength = 64
 
 // QuietPaths are polled every few seconds and logged at DEBUG.
 var QuietPaths = map[string]bool{
-	"/healthz": true, "/readyz": true, "/internal/nodes/heartbeat": true, "/internal/stats": true,
+	"/healthz": true, "/readyz": true, "/metrics": true, "/internal/nodes/heartbeat": true, "/internal/stats": true,
 }
 
 // API serves the coordinator's routes.
@@ -26,6 +26,7 @@ type API struct {
 	Registry *Registry
 	Router   *Router
 	Client   *http.Client
+	Metrics  http.HandlerFunc // serves GET /metrics
 }
 
 // Routes returns the coordinator's router. Wrap it with httpx.Wrap.
@@ -33,6 +34,7 @@ func (a *API) Routes() *httpx.Router {
 	rt := &httpx.Router{}
 	rt.Handle("GET", "/healthz", a.healthz)
 	rt.Handle("GET", "/readyz", a.readyz)
+	rt.Handle("GET", "/metrics", a.Metrics)
 	rt.Handle("POST", "/internal/nodes/register", a.register)
 	rt.Handle("POST", "/internal/nodes/heartbeat", a.heartbeat)
 	rt.Handle("PUT", "/data/{key}", a.putData)
