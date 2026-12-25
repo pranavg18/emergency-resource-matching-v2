@@ -12,7 +12,7 @@ import uuid
 import pytest
 import requests
 
-from tests.integration.conftest import saved_generation, wait_until
+from tests.integration.conftest import generation, wait_until
 
 KEY = "request:11111111-1111-4111-8111-111111111111"  # shard 1 (contract example)
 
@@ -173,7 +173,7 @@ def test_recovery_repairs_rows_that_diverged(pair):
     def rogue(path, **body):
         """Write behind the coordinator's back, with its generation, or the node refuses."""
         requests.put(f"{stale.url}/internal/{path}", json={"value": '{"rogue":true}', **body}, timeout=2,
-                     headers={"X-Coordinator-Generation": str(saved_generation(pair.coordinator))}).raise_for_status()
+                     headers={"X-Coordinator-Generation": str(generation(pair.coordinator))}).raise_for_status()
 
     # Same version, different content: written first, so the replicated copy
     # (also version 1) is refused as not newer.

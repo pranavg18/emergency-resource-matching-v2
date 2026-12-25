@@ -9,6 +9,8 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/hashicorp/raft"
+
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/scan"
@@ -19,32 +21,32 @@ const MaxNodeIDLength = 64
 
 // QuietPaths are polled every few seconds and logged at DEBUG.
 var QuietPaths = map[string]bool{
-	"/healthz": true, "/readyz": true, "/metrics": true, "/internal/nodes/heartbeat": true, "/internal/stats": true,
+	"/healthz": true, "/readyz": true, "/metrics": true, "/internal/nodes/heartbeat": true,
+	"/internal/stats": true, statusPath: true,
 }
 
-// API serves the coordinator's routes.
+// API is the work of the leading coordinator.
 type API struct {
 	Config   Config
 	Registry *Registry
 	Router   *Router
 	Nodes    *Nodes
-	Metrics  http.HandlerFunc // serves GET /metrics
+	Group    *Group // nil in tests of a leader without a group
 }
 
-// Routes returns the coordinator's router. Wrap it with httpx.Wrap.
-func (a *API) Routes() *httpx.Router {
-	rt := &httpx.Router{}
-	rt.Handle("GET", "/healthz", a.healthz)
-	rt.Handle("GET", "/readyz", a.readyz)
-	rt.Handle("GET", "/metrics", a.Metrics)
-	rt.Handle("POST", "/internal/nodes/register", a.register)
-	rt.Handle("POST", "/internal/nodes/heartbeat", a.heartbeat)
-	rt.Handle("PUT", "/data/{key}", a.putData)
-	rt.Handle("GET", "/data/{key}", a.getData)
-	rt.Handle("DELETE", "/data/{key}", a.deleteData)
-	rt.Handle("GET", "/data", a.scanData)
-	rt.Handle("GET", "/cluster", a.cluster)
-	return rt
+// leaderRoutes are the calls that only the leader can answer.
+var leaderRoutes = []struct {
+	method, pattern string
+	handle          func(*API, http.ResponseWriter, *http.Request)
+}{
+	{"POST", "/internal/nodes/register", (*API).register},
+	{"POST", "/internal/nodes/heartbeat", (*API).heartbeat},
+	{"POST", joinPath, (*API).join},
+	{"PUT", "/data/{key}", (*API).putData},
+	{"GET", "/data/{key}", (*API).getData},
+	{"DELETE", "/data/{key}", (*API).deleteData},
+	{"GET", "/data", (*API).scanData},
+	{"GET", "/cluster", (*API).cluster},
 }
 
 // reply writes v, or err as an error response; anything that is not already
@@ -68,14 +70,15 @@ func reply(w http.ResponseWriter, r *http.Request, v any, err error) {
 	httpx.WriteError(w, apiErr)
 }
 
-func (a *API) healthz(w http.ResponseWriter, r *http.Request) {
-	reply(w, r, map[string]string{"status": "ok"}, nil)
-}
-
-// readyz: the coordinator holds no state it must load first, so it is ready
-// once serving.
-func (a *API) readyz(w http.ResponseWriter, r *http.Request) {
-	reply(w, r, map[string]string{"status": "ready"}, nil)
+// join takes another coordinator into the group.
+func (a *API) join(w http.ResponseWriter, r *http.Request) {
+	body, apiErr := httpx.ReadObject(r)
+	if apiErr != nil {
+		reply(w, r, nil, apiErr)
+		return
+	}
+	id, _ := body.String("id")
+	reply(w, r, struct{}{}, a.Group.Join(raft.ServerID(id)))
 }
 
 func nodeID(body httpx.Object) (string, error) {
@@ -146,6 +149,9 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 // replaced without noticing could still write to a node this one relies on.
 func (a *API) checkGeneration(r *http.Request, nodeID string, body httpx.Object) error {
 	if !body.Has("generation") {
+		if len(a.Config.Peers) > 1 {
+			return httpx.Invalid("%s runs a version that cannot refuse a replaced coordinator; a group of them needs a newer one", nodeID)
+		}
 		httpx.Logger(r.Context()).Warn(fmt.Sprintf("node %s runs a version that cannot refuse a replaced coordinator", nodeID))
 		return nil
 	}
@@ -267,6 +273,32 @@ func (a *API) scanData(w http.ResponseWriter, r *http.Request) {
 
 // --- GET /cluster --------------------------------------------------------
 
+type coordinatorView struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+	Role  string `json:"role"`
+}
+
+// coordinators lists the group. One counts as UP if it answers and is a member.
+func (a *API) coordinators(r *http.Request) []coordinatorView {
+	up := map[string]bool{a.Config.Self.Name: true}
+	for _, status := range a.Group.askOthers(r.Context()) {
+		up[status.Name] = status.Joined
+	}
+	views := []coordinatorView{}
+	for _, peer := range a.Config.Peers {
+		view := coordinatorView{Name: peer.Name, State: Down, Role: "follower"}
+		if up[peer.Name] {
+			view.State = Up
+		}
+		if peer.Name == a.Config.Self.Name {
+			view.Role = "leader"
+		}
+		views = append(views, view)
+	}
+	return views
+}
+
 type nodeView struct {
 	NodeID        string          `json:"node_id"`
 	URL           string          `json:"url"`
@@ -334,5 +366,5 @@ func (a *API) cluster(w http.ResponseWriter, r *http.Request) {
 		}
 		views = append(views, view)
 	}
-	reply(w, r, map[string]any{"shards": views}, nil)
+	reply(w, r, map[string]any{"generation": a.Nodes.Generation, "coordinators": a.coordinators(r), "shards": views}, nil)
 }

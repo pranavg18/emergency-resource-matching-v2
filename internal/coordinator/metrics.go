@@ -18,6 +18,8 @@ var (
 		"Nodes that are UP and hold every acknowledged write. At 0 the shard answers 503.", []string{"shard"}, nil)
 	failoversDesc = prometheus.NewDesc("emergency_shard_failovers_total",
 		"Times another node took over as the shard's primary.", []string{"shard"}, nil)
+	leaderDesc = prometheus.NewDesc("emergency_coordinator_leader",
+		"1 for the coordinator that leads the group, 0 for the others.", []string{"coordinator"}, nil)
 	nodeDownsDesc = prometheus.NewDesc("emergency_node_downs_total",
 		"Times a storage node was marked DOWN.", []string{"shard", "node"}, nil)
 )

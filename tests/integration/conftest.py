@@ -13,6 +13,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import random
 import signal
 import socket
 import shutil
@@ -206,14 +207,106 @@ def start_storage_node(tmp_path, servers):
     return _start
 
 
-def saved_generation(coordinator: Server) -> int:
-    return json.loads((Path(coordinator.env["DATA_DIR"]) / "in-sync.json").read_text())["generation"]
+def generation(coordinator: Server) -> int:
+    """The number of the coordinator that leads. Storage nodes refuse any lower one."""
+    return requests.get(f"{coordinator.url}/cluster", timeout=10).json()["generation"]
+
+
+class Service:
+    """One address for several coordinators, as a Kubernetes Service is: every
+    connection goes to one of them, any that accepts it."""
+
+    def __init__(self, members: list[Server]):
+        self.members = members
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        while True:
+            try:
+                caller, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._connect, args=(caller,), daemon=True).start()
+
+    def _connect(self, caller: socket.socket) -> None:
+        for member in random.sample(self.members, len(self.members)):
+            try:
+                callee = socket.create_connection(("127.0.0.1", member.port), timeout=2)
+            except OSError:
+                continue
+            callee.settimeout(None)
+            threading.Thread(target=self._copy, args=(callee, caller), daemon=True).start()
+            self._copy(caller, callee)
+            return
+        caller.close()
+
+    @staticmethod
+    def _copy(source: socket.socket, target: socket.socket) -> None:
+        try:
+            while data := source.recv(65536):
+                target.sendall(data)
+        except OSError:
+            pass
+        for end in (source, target):
+            try:
+                end.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class CoordinatorGroup:
+    """Three coordinators behind one address."""
+
+    def __init__(self, members: dict[str, Server]):
+        self.members = members
+        self.service = Service(list(members.values()))
+        self.url = self.service.url
+
+    def status(self, name: str) -> Optional[dict]:
+        try:
+            return requests.get(f"{self.members[name].url}/internal/coordinators/status", timeout=1).json()
+        except requests.RequestException:
+            return None
+
+    def cluster(self, through: Optional[str] = None) -> dict:
+        response = requests.get((self.members[through].url if through else self.url) + "/cluster", timeout=10)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def leader(self) -> str:
+        return next(c["name"] for c in self.cluster()["coordinators"] if c["role"] == "leader")
+
+    def others(self, name: str) -> list[str]:
+        return [other for other in self.members if other != name]
+
+    def complete(self) -> bool:
+        """All three are members, and none of them is there twice."""
+        statuses = [self.status(name) for name in self.members]
+        return all(s and s["joined"] and len(s["members"]) == len(self.members) for s in statuses)
+
+    def shut_down(self, name: str) -> None:
+        """Stop one the way Kubernetes does: it gets no new connections from then on."""
+        self.service.members.remove(self.members[name])
+        self.members[name].stop()
+
+    def start(self, name: str) -> None:
+        self.members[name].start()
+        self.service.members.append(self.members[name])
+
+    def wipe(self, name: str) -> None:
+        """What losing the disk leaves behind."""
+        assert self.members[name].proc.poll() is not None
+        shutil.rmtree(self.members[name].env["DATA_DIR"])
 
 
 class Cluster:
-    """A coordinator plus storage nodes keyed by node id (`s0-a`, `s0-b`, ...)."""
+    """A coordinator plus storage nodes keyed by node id (`s0-a`, `s0-b`, ...).
 
-    def __init__(self, coordinator: Server, nodes: dict[str, Server]):
+    `coordinator` is a Server, or a CoordinatorGroup."""
+
+    def __init__(self, coordinator, nodes: dict[str, Server]):
         self.coordinator = coordinator
         self.nodes = nodes
         self.url = coordinator.url
@@ -234,18 +327,20 @@ class Cluster:
 
 
 @pytest.fixture
-def start_cluster(start_coordinator, start_storage_node):
-    """Start a coordinator and `replicas` nodes per shard; `a` nodes register first."""
+def start_cluster(start_coordinator, start_group, start_storage_node):
+    """Start a coordinator (or `coordinators=3` of them) and `replicas` nodes per shard; `a` nodes register first."""
 
     def _start(
         replicas: int = 1,
         shards: tuple[int, ...] = (0, 1, 2),
         heartbeat_interval_ms: int = 150,
         heartbeat_timeout_ms: int = 1000,
+        coordinators: int = 1,
     ) -> Cluster:
         from concurrent.futures import ThreadPoolExecutor
 
-        coordinator = start_coordinator(heartbeat_interval_ms, heartbeat_timeout_ms)
+        start = start_coordinator if coordinators == 1 else start_group
+        coordinator = start(heartbeat_interval_ms, heartbeat_timeout_ms)
         cluster = Cluster(coordinator, {})
         for suffix in "ab"[:replicas]:
             node_ids = [(f"s{shard}-{suffix}", shard) for shard in shards]
@@ -281,3 +376,43 @@ def start_coordinator(tmp_path, servers):
         return server.start()
 
     return _start
+
+
+@pytest.fixture
+def start_group(tmp_path, servers):
+    """Start three coordinators. `prepare` may put something into their data directories first."""
+    groups = []
+
+    def _start(heartbeat_interval_ms: int = 200, heartbeat_timeout_ms: int = 1000,
+               election_timeout_ms: int = 200, prepare: Optional[Callable[[dict[str, Path]], None]] = None) -> CoordinatorGroup:
+        names = ["c-0", "c-1", "c-2"]
+        ports = {name: (free_port(), free_port()) for name in names}
+        folders = {name: tmp_path / name for name in names}
+        for folder in folders.values():
+            folder.mkdir()
+        if prepare:
+            prepare(folders)
+        members = {}
+        for name in names:
+            env = {
+                "DATA_DIR": str(folders[name]),
+                "COORDINATOR_NAME": name,
+                "COORDINATOR_PEERS": ",".join(f"{n}=127.0.0.1:{h}:{r}" for n, (h, r) in ports.items()),
+                "ELECTION_TIMEOUT_MS": str(election_timeout_ms),
+                "HEARTBEAT_INTERVAL_MS": str(heartbeat_interval_ms),
+                "HEARTBEAT_TIMEOUT_MS": str(heartbeat_timeout_ms),
+                "LOG_LEVEL": "DEBUG",
+            }
+            members[name] = Server("coordinator", env, tmp_path, port=ports[name][0])
+            servers.append(members[name])
+            members[name].start()
+        group = CoordinatorGroup(members)
+        groups.append(group)
+        assert wait_until(group.complete, timeout=15), "\n".join(m.logs() for m in members.values())
+        return group
+
+    yield _start
+    for group in groups:
+        group.service.listener.close()
+        for member in group.members.values():
+            member.kill()  # each would take a second to hand over

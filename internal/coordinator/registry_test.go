@@ -111,15 +111,15 @@ func TestMarkDownIfStaleSparesANodeThatJustHeartbeat(t *testing.T) {
 	}
 }
 
-// restarted is a registry as a new coordinator process builds it: no nodes
-// yet, and shard 1's in-sync set read from disk.
+// restarted is a registry as a new leader builds it: no nodes yet, and shard
+// 1's in-sync set from the saved state.
 func restarted(inSync ...string) *Registry {
 	r := newTestRegistry(nil)
 	stores := map[string]string{}
 	for _, id := range inSync {
 		stores[id] = "store-of-" + id
 	}
-	r.Restore(&SavedState{InSync: [][]string{{}, inSync, {}}, Stores: stores}, func(SavedState) error { return nil })
+	r.Restore(SavedState{InSync: [][]string{{}, inSync, {}}, Stores: stores}, func(SavedState) error { return nil })
 	return r
 }
 
@@ -159,9 +159,9 @@ func TestAfterARestartAnyInSyncNodeMayLead(t *testing.T) {
 
 func TestPersistSavesEveryChangeOnceAndRetriesAFailedSave(t *testing.T) {
 	r := newTestRegistry(nil)
-	var got [][]string
+	got := make([][]string, 3)
 	saves, broken := 0, false
-	r.Restore(nil, func(state SavedState) error {
+	r.Restore(SavedState{}, func(state SavedState) error {
 		if broken {
 			return errors.New("disk full")
 		}
@@ -180,15 +180,15 @@ func TestPersistSavesEveryChangeOnceAndRetriesAFailedSave(t *testing.T) {
 			t.Fatalf("%s: %d saves, shard 1 = %v; want %d, %v", step, saves, got[1], wantSaves, want)
 		}
 	}
-	check("start", 1)
+	check("start", 0)
 	mustRegister(t, r, "s1-a", 1)
-	check("an empty first node is only provisional", 2)
+	check("an empty first node is only provisional", 1)
 	if err := r.Acknowledge(1, map[string]bool{"s1-a": true}); err != nil {
 		t.Fatal(err)
 	}
-	check("first acknowledged write", 3, "s1-a")
+	check("first acknowledged write", 2, "s1-a")
 	mustRegister(t, r, "s1-b", 1)
-	check("a SYNCING node is not in the set", 3, "s1-a")
+	check("a SYNCING node is not in the set, but its address is saved", 3, "s1-a")
 	r.MarkInSync("s1-b", "store-of-s1-b")
 	check("synced", 4, "s1-a", "s1-b")
 	r.MarkDown("s1-a", "test")
@@ -249,7 +249,7 @@ func TestAShardWhoseOnlyUpToDateDiskIsLostWaits(t *testing.T) {
 func TestStoreIDsAreLearnedAfterAnUpgrade(t *testing.T) {
 	r := newTestRegistry(nil)
 	var saved SavedState
-	r.Restore(&SavedState{InSync: [][]string{{}, {"s1-a", "s1-b"}, {}}}, func(state SavedState) error { saved = state; return nil })
+	r.Restore(SavedState{InSync: [][]string{{}, {"s1-a", "s1-b"}, {}}}, func(state SavedState) error { saved = state; return nil })
 	if a := mustRegister(t, r, "s1-a", 1); a.State != Up {
 		t.Fatalf("member saved without a store id = %s, want UP", a.State)
 	}

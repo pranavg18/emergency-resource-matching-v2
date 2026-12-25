@@ -30,7 +30,11 @@ func newTestCluster(t *testing.T) (http.Handler, *Registry) {
 	}
 	nodes := &Nodes{Client: httpx.NewClient()}
 	api := &API{Registry: registry, Router: NewRouter(registry, nodes, quiet()), Nodes: nodes}
-	return httpx.Wrap(api.Routes(), quiet(), QuietPaths, nil), registry
+	routes := &httpx.Router{}
+	for _, route := range leaderRoutes {
+		routes.Handle(route.method, route.pattern, func(w http.ResponseWriter, r *http.Request) { route.handle(api, w, r) })
+	}
+	return httpx.Wrap(routes, quiet(), QuietPaths, nil), registry
 }
 
 // A call cut short because the caller left says nothing about the node, so it

@@ -41,10 +41,9 @@ const (
 // if the node stops being SYNCING (for example it went DOWN); it is requested
 // again when the node is re-admitted.
 //
-// Every pass carries a new epoch, larger than any issued before, even by an
-// earlier coordinator process (it is based on the clock). The node refuses a
-// pass older than one it has seen, and makes a superseded pass stop before it
-// writes again.
+// Every pass carries a new epoch, larger than any this coordinator issued
+// before. The node refuses a pass older than one it has seen, or one of an
+// earlier coordinator, and makes a superseded pass stop before it writes again.
 //
 // A request that arrives while the node's worker is already finishing is not
 // dropped: it is recorded as pending, and the worker checks for it in the same
@@ -60,6 +59,7 @@ type SyncManager struct {
 	mu        sync.Mutex
 	running   map[string]bool
 	pending   map[string]bool
+	stopped   bool
 	lastEpoch int64
 
 	// attempt and sleep are fields so tests can script them.
@@ -75,8 +75,20 @@ func NewSyncManager(registry *Registry, router *Router, nodes *Nodes, logger *sl
 	return m
 }
 
-// NextEpoch is larger than every epoch issued before by this process, and
-// clock-based so it keeps growing across coordinator restarts.
+// Stop makes every sync give up at its next step: another coordinator leads.
+func (m *SyncManager) Stop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopped = true
+}
+
+func (m *SyncManager) isStopped() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopped
+}
+
+// NextEpoch is larger than every epoch issued before by this process.
 func (m *SyncManager) NextEpoch() int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -162,7 +174,7 @@ func (m *SyncManager) pass(nodeURL, sourceURL string, final bool) bool {
 
 func (m *SyncManager) attemptOnce(nodeID string) outcome {
 	node := m.registry.Node(nodeID)
-	if node == nil || node.State != Syncing {
+	if node == nil || node.State != Syncing || m.isStopped() {
 		return abandon
 	}
 	primary := m.registry.Primary(node.Shard)

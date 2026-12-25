@@ -67,7 +67,7 @@ func TestAWriteIsNotAcknowledgedWhileTheInSyncSetCannotBeSaved(t *testing.T) {
 	rt, r := newTestPair(t, ok, broken)
 	full := false
 	var saved [][]string
-	r.Restore(nil, func(state SavedState) error {
+	r.Restore(SavedState{}, func(state SavedState) error {
 		if full {
 			return errors.New("disk full")
 		}
@@ -121,17 +121,19 @@ func TestARefusalStopsTheCoordinatorAndMarksNoNodeDown(t *testing.T) {
 			}
 			replaced := 0
 			rt := NewRouter(r, &Nodes{Client: httpx.NewClient(), Replaced: func(string) { replaced++ }}, quiet())
-			if _, err := rt.Put(context.Background(), shard1Key, "{}", nil); !errors.Is(err, errReplaced) {
+			// Only if the primary refused is it certain that nothing was changed.
+			want := map[string]error{"primary": errNotLeader, "replica": errReplaced}[name]
+			if _, err := rt.Put(context.Background(), shard1Key, "{}", nil); !errors.Is(err, want) {
 				t.Errorf("put = %v", err)
 			}
-			if _, err := rt.Delete(context.Background(), shard1Key, nil); !errors.Is(err, errReplaced) {
+			if _, err := rt.Delete(context.Background(), shard1Key, nil); !errors.Is(err, want) {
 				t.Errorf("delete = %v", err)
 			}
 			if name == "primary" {
-				if _, err := rt.Get(context.Background(), shard1Key); !errors.Is(err, errReplaced) {
+				if _, err := rt.Get(context.Background(), shard1Key); !errors.Is(err, errNotLeader) {
 					t.Errorf("get = %v", err)
 				}
-				if _, err := rt.scanShard(context.Background(), 1, scan.Query{Prefix: "request:"}); !errors.Is(err, errReplaced) {
+				if _, err := rt.scanShard(context.Background(), 1, scan.Query{Prefix: "request:"}); !errors.Is(err, errNotLeader) {
 					t.Errorf("scan = %v", err)
 				}
 			}
@@ -144,5 +146,21 @@ func TestARefusalStopsTheCoordinatorAndMarksNoNodeDown(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The nodes answer, but whether this coordinator still leads is not certain.
+func TestNoReadIsAnsweredWithoutConfirmation(t *testing.T) {
+	rt, _ := newTestPair(t, ok, ok)
+	asked := 0
+	rt.Confirm = func() error { asked++; return errNotLeader }
+	if raw, err := rt.Get(context.Background(), shard1Key); !errors.Is(err, errNotLeader) {
+		t.Errorf("get = %s, %v", raw, err)
+	}
+	if found, err := rt.Scan(context.Background(), scan.Query{Prefix: "request:"}); !errors.Is(err, errNotLeader) {
+		t.Errorf("scan = %+v, %v", found, err)
+	}
+	if asked != 2 {
+		t.Errorf("asked %d times", asked)
 	}
 }
