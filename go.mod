@@ -3,6 +3,7 @@ module github.com/pranavg18/emergency-resource-matching-v2
 go 1.27
 
 require (
+	github.com/anishathalye/porcupine v1.3.1
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/hashicorp/raft v1.8.0
 	github.com/hashicorp/raft-boltdb/v2 v2.4.2
