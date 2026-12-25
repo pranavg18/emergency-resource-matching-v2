@@ -7,6 +7,11 @@ from common import metrics
 from common.config import Settings
 from common.core import APIError, CLOSED, OPEN, TYPES, Conflict, Unavailable, log, now
 
+# A request is PENDING while its message is being worked on: five searches in about
+# 25 s. After this long the message is lost, or stuck behind many others.
+LOST_AFTER_S = 300
+
+
 class ClaimResult(Enum):
     CLAIMED = "claimed"
     UNAVAILABLE = "unavailable"
@@ -185,7 +190,10 @@ class Matcher:
         for record in self.storage.scan("request:", status="PENDING"):
             value = record["value"]
             waited = (datetime.now(timezone.utc) - datetime.fromisoformat(value["created_at"])).total_seconds()
-            if not value["queued"] and waited >= age:
+            if waited >= LOST_AFTER_S:
+                log("message_overdue", request_id=value["id"])
+                self.mark_unmatched(value["id"])  # `rematch` takes it from here.
+            elif not value["queued"] and waited >= age:
                 try:
                     publisher("request.created", {"request_id": value["id"], "attempt": 0,
                                                   "correlation_id": "sweep-" + value["id"]})

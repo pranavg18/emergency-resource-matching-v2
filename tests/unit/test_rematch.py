@@ -239,6 +239,32 @@ def test_no_pass_reads_closed_requests():
     assert reads == ["PENDING", "UNMATCHED"]
 
 
+@pytest.mark.parametrize("queued", [True, False])
+def test_a_pending_request_without_a_message_is_matched(broker, monkeypatch, queued):
+    """Its message is lost, or could never be sent. Only the sweep can find it."""
+    storage = FakeStorage()
+    lost = waiting(storage, "2026-01-01T00:00:00.000Z", status="PENDING", queued=queued)
+    recent = waiting(storage, status="PENDING")  # Its message may still arrive.
+    resource(storage, availability=2)
+    broker.down = True
+    with matching(storage, monkeypatch, sweep_every=1):
+        assert until(lambda: request_status(storage, lost) == "MATCHED")
+        time.sleep(1.5)
+    assert request_status(storage, recent) == "PENDING"
+
+
+def test_a_late_message_after_the_sweep_gave_up_changes_nothing():
+    storage = FakeStorage()
+    request_id = waiting(storage, "2026-01-01T00:00:00.000Z", status="PENDING")
+    resource_id = resource(storage, availability=2)
+    matcher = Matcher(storage)
+    matcher.sweep(Mock())
+    matcher.rematch()
+    Worker(matcher).handle({"request_id": request_id, "attempt": 0})
+    value = storage.get("resource:" + resource_id)["value"]
+    assert value["availability"] == 1 and set(value["assigned_request_ids"]) == {request_id}
+
+
 def test_a_request_that_fails_does_not_hold_up_the_others():
     storage = FakeStorage()
     ids = [waiting(storage, created_at=f"2026-01-01T00:00:0{second}.000Z") for second in range(3)]
