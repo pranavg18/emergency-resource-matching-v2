@@ -159,7 +159,7 @@ func (m *SyncManager) safeAttempt(nodeID string) (result outcome) {
 }
 
 func (m *SyncManager) pass(node, source *NodeInfo, final bool) bool {
-	body := map[string]any{"source_url": source.URL, "final": final, "epoch": m.NextEpoch()}
+	body := map[string]any{"source_url": source.URL, "source_store_id": source.StoreID, "final": final, "epoch": m.NextEpoch()}
 	reply, err := m.nodes.call(context.Background(), http.MethodPost, *node, "/internal/sync/run", nil, body, SyncCallTimeout)
 	if err != nil {
 		m.logger.Warn(fmt.Sprintf("sync pass (final=%t) failed: %v", final, err))
@@ -193,7 +193,7 @@ func (m *SyncManager) attemptOnce(nodeID string) outcome {
 		return abandon
 	}
 	current := m.registry.Primary(node.Shard)
-	if current == nil || current.NodeID != primary.NodeID {
+	if current == nil || current.NodeID != primary.NodeID || current.StoreID != primary.StoreID {
 		return retry // the primary changed under us: start over
 	}
 	if !m.pass(node, current, true) {

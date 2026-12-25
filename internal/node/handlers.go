@@ -402,6 +402,13 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, httpx.Invalid("source_url must be an http(s) URL"))
 		return
 	}
+	sourceStore := ""
+	if body.Has("source_store_id") {
+		if sourceStore, ok = body.String("source_store_id"); !ok {
+			fail(w, r, httpx.Invalid("source_store_id must be a string"))
+			return
+		}
+	}
 	final := false
 	if body.Has("final") {
 		if final, ok = body.Bool("final"); !ok {
@@ -426,7 +433,7 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 	}
 	// The pass carries on if the caller hangs up (see httpx.Wrap); the epoch
 	// fence decides whether its writes may land.
-	result, err := a.Syncer.Run(r.Context(), sourceURL, final, Pass{Generation: g, Epoch: epoch})
+	result, err := a.Syncer.Run(r.Context(), Source{URL: sourceURL, StoreID: sourceStore}, final, Pass{Generation: g, Epoch: epoch})
 	var failed *SyncFailed
 	switch {
 	case errors.As(err, &failed):

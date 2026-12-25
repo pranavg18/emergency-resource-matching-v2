@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/contract"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/store"
 )
@@ -126,8 +127,19 @@ type Syncer struct {
 	Client *http.Client
 }
 
-func (s *Syncer) get(ctx context.Context, rawURL string) (httpx.Reply, error) {
-	reply, err := httpx.Call(ctx, s.Client, http.MethodGet, rawURL, nil, nil, SourceTimeout)
+// Source is the node to copy from. If it has another database by now, it may be
+// empty, and a copy of it would wipe this one. StoreID may be "" if unknown.
+type Source struct {
+	URL     string // no trailing slash
+	StoreID string
+}
+
+func (s *Syncer) get(ctx context.Context, source Source, path string) (httpx.Reply, error) {
+	rawURL, header := source.URL+path, http.Header{}
+	if source.StoreID != "" {
+		header.Set(contract.StoreHeader, source.StoreID)
+	}
+	reply, err := httpx.Call(ctx, s.Client, http.MethodGet, rawURL, header, nil, SourceTimeout)
 	if err != nil {
 		return reply, &SyncFailed{fmt.Sprintf("GET %s: %v", rawURL, err)}
 	}
@@ -153,8 +165,8 @@ func sameEntry(raw json.RawMessage, local store.DigestEntry, held bool) bool {
 	return string(pair[0]) == strconv.FormatInt(local.Version, 10) && hash == local.Hash
 }
 
-// Run makes one pass from sourceURL (no trailing slash).
-func (s *Syncer) Run(ctx context.Context, sourceURL string, final bool, pass Pass) (SyncResult, error) {
+// Run makes one pass from source.
+func (s *Syncer) Run(ctx context.Context, source Source, final bool, pass Pass) (SyncResult, error) {
 	result := SyncResult{Final: final, Epoch: pass.Epoch}
 	if err := s.Gate.Admit(pass.Generation); err != nil {
 		return result, err
@@ -166,7 +178,7 @@ func (s *Syncer) Run(ctx context.Context, sourceURL string, final bool, pass Pas
 	change := func(mutate func() error) error {
 		return s.Fence.Holding(pass, func() error { return s.Gate.Change(pass.Generation, mutate) })
 	}
-	reply, err := s.get(ctx, sourceURL+"/internal/sync/digest")
+	reply, err := s.get(ctx, source, "/internal/sync/digest")
 	if err != nil {
 		return result, err
 	}
@@ -194,8 +206,7 @@ func (s *Syncer) Run(ctx context.Context, sourceURL string, final bool, pass Pas
 		if err := s.Fence.Check(pass); err != nil { // stop early if a newer pass has started
 			return result, err
 		}
-		rowURL := sourceURL + "/internal/data/" + url.PathEscape(key) + "?include_deleted=true"
-		reply, err := s.get(ctx, rowURL)
+		reply, err := s.get(ctx, source, "/internal/data/"+url.PathEscape(key)+"?include_deleted=true")
 		if err != nil {
 			return result, err
 		}
@@ -233,6 +244,6 @@ func (s *Syncer) Run(ctx context.Context, sourceURL string, final bool, pass Pas
 		}
 	}
 	httpx.Logger(ctx).Info(fmt.Sprintf("sync from %s (final=%t): copied %d, removed %d",
-		sourceURL, final, result.Copied, result.Deleted))
+		source.URL, final, result.Copied, result.Deleted))
 	return result, nil
 }
