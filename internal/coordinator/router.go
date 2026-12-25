@@ -177,7 +177,7 @@ func (rt *Router) onPrimaryLocked(ctx context.Context, shard int, method, path s
 		}
 		return nodeReply{}, "", unavailable(shard, "no primary is up")
 	}
-	reply, err = rt.nodes.call(ctx, method, primary.URL, path, query, body, NodeCallTimeout)
+	reply, err = rt.nodes.call(ctx, method, *primary, path, query, body, NodeCallTimeout)
 	writer = primary.NodeID
 	if errors.Is(err, errReplaced) {
 		return nodeReply{}, "", errNotLeader // nothing was changed
@@ -191,7 +191,7 @@ func (rt *Router) onPrimaryLocked(ctx context.Context, shard int, method, path s
 		}
 		httpx.Logger(ctx).Warn(fmt.Sprintf("primary %s failed mid-write; retrying on %s", primary.NodeID, successor.NodeID))
 		writer = successor.NodeID
-		reply, err = rt.nodes.call(ctx, method, successor.URL, path, query, body, NodeCallTimeout)
+		reply, err = rt.nodes.call(ctx, method, *successor, path, query, body, NodeCallTimeout)
 		if errors.As(err, &down) {
 			rt.registry.MarkDown(successor.NodeID, "primary call failed: "+down.Reason)
 			return nodeReply{}, "", unavailable(shard, "primary and its successor did not answer")
@@ -219,7 +219,7 @@ func (rt *Router) onPrimaryLocked(ctx context.Context, shard int, method, path s
 func (rt *Router) replicateLocked(ctx context.Context, shard int, writer, key string, row replicaRow) error {
 	holders := map[string]bool{writer: true}
 	for _, replica := range rt.registry.Others(shard, writer) {
-		reply, err := rt.nodes.call(ctx, http.MethodPut, replica.URL, "/internal/replica/"+key, nil, row, NodeCallTimeout)
+		reply, err := rt.nodes.call(ctx, http.MethodPut, replica, "/internal/replica/"+key, nil, row, NodeCallTimeout)
 		if errors.Is(err, errReplaced) {
 			return err // the new coordinator decides what becomes of this write
 		}
@@ -268,7 +268,7 @@ func (rt *Router) get(ctx context.Context, key string) (json.RawMessage, error) 
 	shard := shardOf(key)
 	rt.settle(shard)
 	for _, node := range rt.registry.Readable(shard) {
-		reply, err := rt.nodes.call(ctx, http.MethodGet, node.URL, "/internal/data/"+key, nil, nil, NodeCallTimeout)
+		reply, err := rt.nodes.call(ctx, http.MethodGet, node, "/internal/data/"+key, nil, nil, NodeCallTimeout)
 		if errors.Is(err, errReplaced) {
 			return nil, errNotLeader
 		}

@@ -58,14 +58,20 @@ type nodeReply struct {
 }
 
 // call makes one call to a storage node, forwarding the request id in ctx. Its
-// error is errReplaced or an *Unreachable.
-func (n *Nodes) call(ctx context.Context, method, base, path string, query url.Values,
+// error is errReplaced or an *Unreachable. A node that has another database than
+// it registered with counts as unreachable: the one meant is gone.
+func (n *Nodes) call(ctx context.Context, method string, node NodeInfo, path string, query url.Values,
 	body any, timeout time.Duration) (nodeReply, error) {
+	base := node.URL
 	target := base + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}
-	header := http.Header{contract.GenerationHeader: {strconv.FormatInt(n.Generation, 10)}}
+	header := http.Header{}
+	header.Set(contract.GenerationHeader, strconv.FormatInt(n.Generation, 10))
+	if node.StoreID != "" {
+		header.Set(contract.StoreHeader, node.StoreID)
+	}
 	reply, err := httpx.Call(ctx, n.Client, method, target, header, body, timeout)
 	if err != nil {
 		return nodeReply{}, &Unreachable{fmt.Sprintf("%s %s%s: %v", method, base, path, err)}
@@ -79,9 +85,12 @@ func (n *Nodes) call(ctx context.Context, method, base, path string, query url.V
 	}
 	result := nodeReply{Status: reply.Status, Body: obj, Raw: reply.Body}
 	if reply.Status == http.StatusConflict {
-		if refusal := relay(result); refusal.Code == "STALE_COORDINATOR" {
+		switch refusal := relay(result); refusal.Code {
+		case "STALE_COORDINATOR":
 			n.replaced(fmt.Sprintf("%s refused this coordinator: %s", base, refusal.Message))
 			return nodeReply{}, errReplaced
+		case "OTHER_STORE":
+			return nodeReply{}, &Unreachable{fmt.Sprintf("%s %s%s: it came back with another database", method, base, path)}
 		}
 	}
 	return result, nil

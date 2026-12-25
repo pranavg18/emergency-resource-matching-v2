@@ -61,7 +61,7 @@ func (l *Lead) start(ctx context.Context, cfg Config, timings *Metrics, logger *
 	context.AfterFunc(ctx, syncer.Stop)
 	for _, url := range l.State.URLs {
 		go func() {
-			if _, err := nodes.call(ctx, http.MethodPost, url, "/internal/takeover", nil, struct{}{}, NodeCallTimeout); err != nil {
+			if _, err := nodes.call(ctx, http.MethodPost, NodeInfo{URL: url}, "/internal/takeover", nil, struct{}{}, NodeCallTimeout); err != nil {
 				logger.Debug(fmt.Sprintf("telling %s about the new leader: %v", url, err))
 			}
 		}()

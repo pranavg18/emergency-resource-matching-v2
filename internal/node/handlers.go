@@ -35,16 +35,27 @@ func (a *API) Routes() *httpx.Router {
 	rt.Handle("GET", "/healthz", a.healthz)
 	rt.Handle("GET", "/readyz", a.readyz)
 	rt.Handle("GET", "/metrics", a.Metrics)
-	rt.Handle("PUT", "/internal/data/{key}", a.putData)
-	rt.Handle("GET", "/internal/data/{key}", a.getData)
-	rt.Handle("DELETE", "/internal/data/{key}", a.deleteData)
-	rt.Handle("PUT", "/internal/replica/{key}", a.putReplica)
-	rt.Handle("GET", "/internal/data", a.scanData)
-	rt.Handle("GET", "/internal/sync/digest", a.syncDigest)
-	rt.Handle("POST", "/internal/sync/run", a.syncRun)
-	rt.Handle("GET", "/internal/stats", a.stats)
+	rt.Handle("PUT", "/internal/data/{key}", a.own(a.putData))
+	rt.Handle("GET", "/internal/data/{key}", a.own(a.getData))
+	rt.Handle("DELETE", "/internal/data/{key}", a.own(a.deleteData))
+	rt.Handle("PUT", "/internal/replica/{key}", a.own(a.putReplica))
+	rt.Handle("GET", "/internal/data", a.own(a.scanData))
+	rt.Handle("GET", "/internal/sync/digest", a.own(a.syncDigest))
+	rt.Handle("POST", "/internal/sync/run", a.own(a.syncRun))
+	rt.Handle("GET", "/internal/stats", a.own(a.stats))
 	rt.Handle("POST", "/internal/takeover", a.takeover)
 	return rt
+}
+
+// own refuses a call meant for a database this node does not have.
+func (a *API) own(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if want := r.Header.Get(contract.StoreHeader); want != "" && want != a.Store.ID() {
+			fail(w, r, httpx.NewError(http.StatusConflict, "OTHER_STORE", "this node has another database than %q", want))
+			return
+		}
+		h(w, r)
+	}
 }
 
 // fail writes err as an error response; anything that is not already an

@@ -328,7 +328,7 @@ func (a *API) keyCount(r *http.Request, node NodeInfo) json.RawMessage {
 	if node.State == Down {
 		return null
 	}
-	stats, err := a.Nodes.call(r.Context(), http.MethodGet, node.URL, "/internal/stats", nil, nil, NodeCallTimeout)
+	stats, err := a.Nodes.call(r.Context(), http.MethodGet, node, "/internal/stats", nil, nil, NodeCallTimeout)
 	if err != nil || stats.Status != http.StatusOK {
 		return null
 	}
