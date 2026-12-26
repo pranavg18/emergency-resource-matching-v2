@@ -16,6 +16,7 @@ import (
 type Injector struct {
 	c    *Cluster
 	m    *Matching // nil if only the storage is checked
+	odd  *Process  // the node whose disk was changed last
 	rnd  *rand.Rand
 	ctx  context.Context
 	note func(format string, args ...any)
@@ -62,7 +63,8 @@ var matcherFaults = []fault{
 }
 
 // faults must not lose the last copy of anything, since then the cluster is
-// right to stop. So a disk is only emptied while the other copy is complete.
+// right to stop. So a disk is only changed while the other copy is complete. If
+// it turns out that it was not, the node gets its right disk back: see giveBack.
 var faults = []fault{
 	{"node-killed", func(j *Injector) bool {
 		n := j.node()
@@ -95,30 +97,71 @@ var faults = []fault{
 			j.say("%s loses its disk", n.Name)
 			n.Down(syscall.SIGKILL)
 			j.wait(0, 1500)
-			return j.start(n, true)
+			return j.change(n, n.Lose)
 		case 1:
-			// Calls to it wait while it is gone, so nobody notices, and at first
-			// it cannot tell the coordinators either.
 			if _, primary, _ := j.key(); primary != nil {
 				n = primary // the one that is asked
 			}
 			j.say("%s loses its disk and is back before anyone notices", n.Name)
-			for _, p := range slices.Concat(j.c.Coordinators, j.c.Nodes) {
-				j.c.net.Cut(n.Name, p.Name)
-			}
-			time.Sleep(50 * time.Millisecond) // for the calls that are running
-			n.Down(syscall.SIGKILL)
-			ok := j.start(n, true) && j.c.await(j.ctx, time.Second, func() bool { return j.c.records(n) >= 0 }) == nil
-			j.c.net.HealExcept(n.Name)
-			j.wait(100, 1000)
-			return ok
+			return j.changeUnnoticed(n, n.Lose)
 		}
 		p := j.coordinator()
 		j.say("%s loses its disk, and %s is killed", n.Name, p.Name)
 		n.Down(syscall.SIGKILL)
 		p.Down(syscall.SIGKILL)
-		ok := j.start(n, true)
+		ok := j.change(n, n.Lose)
 		j.wait(0, 1000)
+		return ok
+	}},
+	{"node-set-back", func(j *Injector) bool {
+		if !j.whole() {
+			return false
+		}
+		_, n, other := j.key()
+		if n == nil {
+			return false
+		}
+		if j.rnd.IntN(2) == 0 {
+			n, other = other, n
+		}
+		j.say("a backup is made of the disk of %s", n.Name)
+		if err := n.Backup(); err != nil {
+			j.say("%v", err)
+			return false
+		}
+		old, ok := j.c.digest(n)
+		if !ok {
+			return false
+		}
+		alone := j.rnd.IntN(4) == 0
+		if alone {
+			j.say("%s is killed, so only %s has what is written now", other.Name, n.Name)
+			other.Down(syscall.SIGKILL)
+		}
+		// A backup from the last moments goes unnoticed, and that is known.
+		if !j.c.Surpassed(j.ctx, n, old, 8*time.Second) {
+			j.say("the coordinators may not know that it is outdated, so it is not used")
+			return false
+		}
+		if !alone && j.rnd.IntN(3) == 0 {
+			j.say("%s gets its old disk back before anyone notices", n.Name)
+			return j.changeUnnoticed(n, n.SetBack)
+		}
+		j.say("everything stops, and %s is the first to be back, with its old disk", n.Name)
+		all := slices.Concat(j.c.Coordinators, j.c.Nodes)
+		for _, p := range all {
+			if p.running.Load() {
+				p.signal(syscall.SIGKILL)
+			}
+		}
+		for _, p := range all {
+			p.Down(syscall.SIGKILL)
+		}
+		ok = j.change(n, n.SetBack)
+		for _, p := range j.c.Coordinators {
+			ok = j.start(p, nil) && ok
+		}
+		j.wait(500, 2500)
 		return ok
 	}},
 	{"coordinator-killed", func(j *Injector) bool {
@@ -150,7 +193,7 @@ var faults = []fault{
 		j.say("%s loses its disk", p.Name)
 		p.Down(syscall.SIGKILL)
 		j.wait(0, 1000)
-		return j.start(p, true)
+		return j.start(p, p.Wipe)
 	}},
 	{"leader-and-primary-killed", func(j *Injector) bool {
 		leader, primary, _ := j.key()
@@ -178,7 +221,7 @@ var faults = []fault{
 		for _, p := range j.c.Coordinators {
 			p.Down(syscall.SIGKILL)
 		}
-		return j.start(n, false)
+		return j.start(n, nil)
 	}},
 	{"leader-cut-off", func(j *Injector) bool {
 		leader, _, _ := j.key()
@@ -289,7 +332,32 @@ func (j *Injector) wait(low, high int) {
 	time.Sleep(time.Duration(float64(low)+f*f*float64(high-low)) * time.Millisecond)
 }
 
-func (j *Injector) whole() bool { return j.c.await(j.ctx, 6*time.Second, j.c.Whole) == nil }
+func (j *Injector) whole() bool { return j.Settle(j.ctx, 6*time.Second) == nil }
+
+// Settle waits until nothing is missing any more.
+func (j *Injector) Settle(ctx context.Context, limit time.Duration) error {
+	return j.c.await(ctx, limit, func() bool { j.giveBack(); return j.c.Whole() })
+}
+
+// giveBack does what a person has to do if the only node with the newest writes
+// has come back with another disk: put its right disk back. It can be the only
+// one on purpose, or because the leader has just changed.
+func (j *Injector) giveBack() {
+	n := j.odd
+	if n == nil || !j.c.WaitsFor(n) {
+		return
+	}
+	j.say("only %s had the newest writes, so it gets its right disk back", n.Name)
+	n.Down(syscall.SIGKILL)
+	j.start(n, n.GiveBack)
+	j.odd = nil
+}
+
+// change starts a node that is down with another disk.
+func (j *Injector) change(n *Process, disk func() error) bool {
+	j.odd = n
+	return j.start(n, disk)
+}
 
 func (j *Injector) matcher() *Process { return j.m.Matchers[j.rnd.IntN(len(j.m.Matchers))] }
 
@@ -313,13 +381,30 @@ func (j *Injector) key() (leader, primary, replica *Process) {
 	return leader, primary, replica
 }
 
-func (j *Injector) start(p *Process, empty bool) bool {
-	if empty {
-		if err := p.Wipe(); err != nil {
+// start starts a process that is down, after changing its disk if change is not nil.
+func (j *Injector) start(p *Process, change func() error) bool {
+	if change != nil {
+		if err := change(); err != nil {
 			j.say("%s: %v", p.Name, err)
+			return false
 		}
 	}
 	return p.Start() == nil
+}
+
+// changeUnnoticed lets a node come back with another disk before anyone knows.
+// Calls to it wait while it is gone, and at first it cannot tell the
+// coordinators either.
+func (j *Injector) changeUnnoticed(n *Process, change func() error) bool {
+	for _, p := range slices.Concat(j.c.Coordinators, j.c.Nodes) {
+		j.c.net.Cut(n.Name, p.Name)
+	}
+	time.Sleep(50 * time.Millisecond) // for the calls that are running
+	n.Down(syscall.SIGKILL)
+	ok := j.change(n, change) && j.c.await(j.ctx, time.Second, func() bool { return j.c.records(n) >= 0 }) == nil
+	j.c.net.HealExcept(n.Name)
+	j.wait(100, 1000)
+	return ok
 }
 
 // killTogether lets the replica lead for a moment, before the primary is back.
@@ -330,7 +415,7 @@ func (j *Injector) killTogether(leader, primary *Process) bool {
 	primary.Down(syscall.SIGKILL)
 	j.c.net.Heal()
 	j.wait(0, 500)
-	if !j.start(leader, false) {
+	if !j.start(leader, nil) {
 		return false
 	}
 	j.wait(300, 2500)
