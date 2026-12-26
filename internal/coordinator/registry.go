@@ -48,6 +48,14 @@ type RegistryError struct{ Message string }
 
 func (e *RegistryError) Error() string { return e.Message }
 
+// OlderCopy is a registration with a database that has counted fewer changes
+// than are known of it.
+type OlderCopy struct{ Writes, Least int64 }
+
+func (e *OlderCopy) Error() string {
+	return fmt.Sprintf("an older copy of its disk: %d changes, but it had at least %d", e.Writes, e.Least)
+}
+
 // NodeInfo is one storage node as the coordinator sees it.
 type NodeInfo struct {
 	NodeID        string
@@ -242,7 +250,8 @@ type Registration struct {
 	URL        string
 	StoreID    string // "" if the node does not send one
 	MaxVersion int64  // 0 if its database is empty
-	Writes     int64  // changes its database has seen, 0 if it does not count them
+	Writes     int64  // changes its database has seen
+	Counts     bool   // false if it runs a version that does not count them
 }
 
 // Register records a node (new, or re-registering after its own restart or
@@ -255,6 +264,12 @@ func (r *Registry) Register(reg Registration) (NodeInfo, error) {
 		return NodeInfo{}, &RegistryError{fmt.Sprintf("%s is registered for shard %d, not %d", nodeID, known, shard)}
 	}
 	info := r.shards[shard]
+	if least := r.leastWritesLocked(info, nodeID, reg.StoreID); reg.Counts && reg.Writes < least {
+		r.mu.Unlock()
+		err := &OlderCopy{reg.Writes, least}
+		r.logger.Error(fmt.Sprintf("node %s came back with %v", nodeID, err))
+		return NodeInfo{}, err
+	}
 	node := info.nodes[nodeID]
 	if node == nil {
 		node = &NodeInfo{NodeID: nodeID, Shard: shard, State: Syncing, Role: RoleReplica}

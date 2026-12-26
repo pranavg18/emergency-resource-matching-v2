@@ -138,11 +138,19 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	node, err := a.Registry.Register(Registration{
-		NodeID: id, Shard: int(shard), URL: strings.TrimRight(url, "/"), StoreID: storeID, MaxVersion: maxVersion, Writes: writes,
+		NodeID: id, Shard: int(shard), URL: strings.TrimRight(url, "/"), StoreID: storeID, MaxVersion: maxVersion,
+		Writes: writes, Counts: body.Has("writes"),
 	})
 	var conflict *RegistryError
 	if errors.As(err, &conflict) {
 		reply(w, r, nil, httpx.Invalid("%s", conflict.Message))
+		return
+	}
+	var older *OlderCopy
+	if errors.As(err, &older) {
+		e := httpx.NewError(http.StatusConflict, "OLDER_COPY", "%s; give it a new store id, then register again", older)
+		e.Extra = map[string]any{"writes": older.Least}
+		reply(w, r, nil, e)
 		return
 	}
 	reply(w, r, map[string]any{

@@ -159,7 +159,8 @@ func (m *SyncManager) safeAttempt(nodeID string) (result outcome) {
 }
 
 func (m *SyncManager) pass(node, source *NodeInfo, final bool) bool {
-	body := map[string]any{"source_url": source.URL, "source_store_id": source.StoreID, "final": final, "epoch": m.NextEpoch()}
+	body := map[string]any{"source_url": source.URL, "source_store_id": source.StoreID, "source_writes": source.Writes,
+		"final": final, "epoch": m.NextEpoch()}
 	reply, err := m.nodes.call(context.Background(), http.MethodPost, *node, "/internal/sync/run", nil, body, SyncCallTimeout)
 	if err != nil {
 		m.logger.Warn(fmt.Sprintf("sync pass (final=%t) failed: %v", final, err))

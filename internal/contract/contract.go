@@ -38,6 +38,11 @@ const GenerationHeader = "X-Coordinator-Generation"
 // knows. What it answered then would be wrong, so it refuses such a call.
 const StoreHeader = "X-Store-ID"
 
+// WritesHeader comes with StoreHeader and says how many changes that database
+// has counted at least. One that has counted fewer is an older copy of it, such
+// as a backup that was put back.
+const WritesHeader = "X-Store-Writes"
+
 // ScanPrefixes are the only prefixes a scan accepts.
 var ScanPrefixes = []string{"request:", "resource:"}
 
