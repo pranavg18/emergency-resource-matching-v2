@@ -38,10 +38,11 @@ anyone to notice, and nothing is ever copied from it.
 An old backup that was put back looks like the disk it replaces. So each database counts
 its own changes, and the coordinators remember how far each one had got. One that has
 counted fewer is treated like an emptied disk. What they remember lags behind by a few
-seconds, so a backup goes unnoticed if everything stops right after it was made. To go
-back to a backup on purpose, put back the disks of all coordinators from the same moment
-too. Never put back the disk of a single coordinator: empty it, and it joins the others
-by itself.
+seconds. So a backup of any age goes unnoticed if everything stops within a few seconds
+after the first write that followed it, and the writes of those seconds can be lost. To
+go back to a backup on purpose, put back the disks of all coordinators from the same
+moment too. Never put back the disk of a single coordinator: empty it, and it joins the
+others by itself.
 
 If the newest data is gone for good, stop all coordinators, delete their volumes and
 start them again. Each shard then trusts the first node to register that has data, so do
