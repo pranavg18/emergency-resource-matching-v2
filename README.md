@@ -33,11 +33,20 @@ The coordinators remember which nodes of each shard hold every acknowledged writ
 a node that missed some never leads its shard, nor one that came back with an empty
 disk: the shard answers 503 until an up-to-date node is back. Each call to a node names
 the disk it is meant for, so an emptied one refuses even if it was back too quickly for
-anyone to notice, and nothing is ever copied from it. If the newest data is gone for
-good, stop all coordinators, delete their volumes and start them again. Each shard then
-trusts the first node to register that has data, so do this only while every other
-shard has both nodes up to date (`in_sync` in `/cluster`). Writes that only the lost
-disk had are gone.
+anyone to notice, and nothing is ever copied from it.
+
+An old backup that was put back looks like the disk it replaces. So each database counts
+its own changes, and the coordinators remember how far each one had got. One that has
+counted fewer is treated like an emptied disk. What they remember lags behind by a few
+seconds, so a backup goes unnoticed if everything stops right after it was made. To go
+back to a backup on purpose, put back the disks of all coordinators from the same moment
+too. Never put back the disk of a single coordinator: empty it, and it joins the others
+by itself.
+
+If the newest data is gone for good, stop all coordinators, delete their volumes and
+start them again. Each shard then trusts the first node to register that has data, so do
+this only while every other shard has both nodes up to date (`in_sync` in `/cluster`).
+Writes that only the lost disk had are gone.
 
 ### Three coordinators
 
@@ -173,8 +182,8 @@ docker run --rm --mount "type=bind,source=.,target=/app,readonly" -w /app python
 ### Consistency while things fail
 
 Two programs let clients use the system for a while, and meanwhile kill and freeze
-processes, empty disks and cut network connections. They need Linux or macOS, and
-touch only processes and folders of their own.
+processes, empty disks or put old copies back, and cut network connections. They need
+Linux or macOS, and touch only processes and folders of their own.
 
 ```bash
 go run ./tests/consistency
@@ -210,6 +219,7 @@ Does it find mistakes? In runs of 30 seconds with all kinds of failures:
 | Before #8: a restarted coordinator forgot which nodes were up to date | 4 of 4 |
 | Before #9: a node with an empty disk could lead | 4 of 4 |
 | Before #16: three rare crashes, found with the first draft of this program | 3 of 4 |
+| Before an older copy of a disk was noticed | 3 of 8 |
 | Now | 0 of 20 |
 
 This shows that nothing went wrong in these runs, not that nothing can. CI runs both
