@@ -69,11 +69,7 @@ func run(listen string) error {
 		Metrics: set.Handler(),
 		Syncer:  &node.Syncer{Store: st, Gate: gate, Fence: node.NewFence(), Client: client},
 	}
-	maxVersion := func() (int64, error) {
-		stats, err := st.Stats()
-		return stats.MaxVersion, err
-	}
-	heartbeat := node.NewHeartbeat(cfg, client, gate, st.ID(), maxVersion, logger)
+	heartbeat := node.NewHeartbeat(cfg, client, gate, st, logger)
 	api.Register = heartbeat.Again
 	go heartbeat.Run(ctx)
 	logger.Info(fmt.Sprintf("storage node %s (shard %d) started, data in %s", cfg.NodeID, cfg.Shard, dbPath))

@@ -27,6 +27,9 @@ type SavedState struct {
 	// URLs is where each storage node was reached last, so that a new leader can
 	// call them all at once instead of waiting for their heartbeats.
 	URLs map[string]string `json:"urls,omitempty"`
+	// Writes is how many changes the database of each of those nodes has seen,
+	// or somewhat fewer: see writes.go.
+	Writes map[string]int64 `json:"writes,omitempty"`
 }
 
 func (s SavedState) check(shardCount int) error {
@@ -41,7 +44,7 @@ func (s SavedState) clone() SavedState {
 	for i, ids := range s.InSync {
 		s.InSync[i] = append([]string{}, ids...)
 	}
-	s.Stores, s.URLs = maps.Clone(s.Stores), maps.Clone(s.URLs)
+	s.Stores, s.URLs, s.Writes = maps.Clone(s.Stores), maps.Clone(s.URLs), maps.Clone(s.Writes)
 	return s
 }
 

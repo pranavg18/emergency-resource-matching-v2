@@ -57,6 +57,7 @@ type NodeInfo struct {
 	Role          string
 	StoreID       string // identifies the node's database; "" if it did not say
 	MaxVersion    int64
+	Writes        int64     // changes its database has seen at least, 0 if it does not count them
 	LastHeartbeat time.Time // also carries Go's monotonic reading, used for timeouts
 	Downs         int       // times it was marked DOWN
 }
@@ -147,6 +148,7 @@ type Registry struct {
 	saveMu  sync.Mutex             // held across a save; taken before mu
 	changes int64                  // counts changes to what is saved
 	saved   int64                  // the value of changes the last save covered
+	last    SavedState             // as saved last
 }
 
 // NewRegistry returns an empty registry for shardCount shards.
@@ -171,7 +173,7 @@ func (r *Registry) Restore(state SavedState, save func(SavedState) error) {
 		}
 	}
 	maps.Copy(r.urls, state.URLs)
-	r.save = save
+	r.last, r.save = state.clone(), save
 }
 
 // Generation is this coordinator's, set by Restore.
@@ -185,21 +187,29 @@ func (r *Registry) Generation() int64 { return r.generation }
 // that lacks an acknowledged write, and under a new coordinator any member may
 // lead. A saved set that is too small is safe: the missing node syncs.
 func (r *Registry) Persist() error {
-	r.mu.Lock()
-	current := r.save == nil || r.saved == r.changes
-	r.mu.Unlock()
-	if current {
+	return r.saveUnless(func() bool { return r.saved == r.changes })
+}
+
+// saveUnless saves the state unless current, called with r.mu held, finds that
+// nothing has changed.
+func (r *Registry) saveUnless(current func() bool) error {
+	unchanged := func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.save == nil || current()
+	}
+	if unchanged() {
 		return nil
 	}
 	r.saveMu.Lock()
 	defer r.saveMu.Unlock()
-	r.mu.Lock()
-	if r.saved == r.changes { // another caller saved it while we waited
-		r.mu.Unlock()
+	if unchanged() { // another caller saved it while we waited
 		return nil
 	}
+	r.mu.Lock()
 	changes := r.changes
-	state := SavedState{Generation: r.generation, InSync: make([][]string, len(r.shards)), Stores: map[string]string{}, URLs: maps.Clone(r.urls)}
+	state := SavedState{Generation: r.generation, InSync: make([][]string, len(r.shards)), Stores: map[string]string{},
+		URLs: maps.Clone(r.urls), Writes: map[string]int64{}}
 	for i, info := range r.shards {
 		if info.provisional {
 			state.InSync[i] = []string{} // still open to a node that has data
@@ -208,7 +218,7 @@ func (r *Registry) Persist() error {
 		state.InSync[i] = sortedKeys(info.inSync)
 		for id, storeID := range info.inSync {
 			if storeID != "" {
-				state.Stores[id] = storeID
+				state.Stores[id], state.Writes[id] = storeID, r.leastWritesLocked(info, id, storeID)
 			}
 		}
 	}
@@ -217,7 +227,7 @@ func (r *Registry) Persist() error {
 		return fmt.Errorf("saving the in-sync sets: %w", err)
 	}
 	r.mu.Lock()
-	r.saved = changes
+	r.saved, r.last = changes, state
 	r.mu.Unlock()
 	return nil
 }
@@ -232,6 +242,7 @@ type Registration struct {
 	URL        string
 	StoreID    string // "" if the node does not send one
 	MaxVersion int64  // 0 if its database is empty
+	Writes     int64  // changes its database has seen, 0 if it does not count them
 }
 
 // Register records a node (new, or re-registering after its own restart or
@@ -249,7 +260,7 @@ func (r *Registry) Register(reg Registration) (NodeInfo, error) {
 		node = &NodeInfo{NodeID: nodeID, Shard: shard, State: Syncing, Role: RoleReplica}
 		info.nodes[nodeID] = node
 	}
-	node.URL, node.StoreID, node.MaxVersion = reg.URL, reg.StoreID, reg.MaxVersion
+	node.URL, node.StoreID, node.MaxVersion, node.Writes = reg.URL, reg.StoreID, reg.MaxVersion, reg.Writes
 	if r.urls[nodeID] != reg.URL {
 		r.urls[nodeID] = reg.URL
 		r.changes++

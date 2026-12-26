@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/store"
 )
 
 const (
@@ -31,12 +32,11 @@ const (
 //     that and registers again.
 //   - Any other failure is logged once and retried; the node keeps serving.
 type Heartbeat struct {
-	Config     Config
-	Client     *http.Client
-	Gate       *Gate
-	StoreID    string
-	MaxVersion func() (int64, error)
-	Logger     *slog.Logger
+	Config Config
+	Client *http.Client
+	Gate   *Gate
+	Store  *store.Store
+	Logger *slog.Logger
 
 	again      chan struct{} // see Again
 	registered bool
@@ -55,8 +55,8 @@ func (h *Heartbeat) Again() {
 }
 
 // NewHeartbeat returns a loop that has not started yet.
-func NewHeartbeat(cfg Config, client *http.Client, gate *Gate, storeID string, maxVersion func() (int64, error), logger *slog.Logger) *Heartbeat {
-	return &Heartbeat{Config: cfg, Client: client, Gate: gate, StoreID: storeID, MaxVersion: maxVersion, Logger: logger,
+func NewHeartbeat(cfg Config, client *http.Client, gate *Gate, st *store.Store, logger *slog.Logger) *Heartbeat {
+	return &Heartbeat{Config: cfg, Client: client, Gate: gate, Store: st, Logger: logger,
 		again: make(chan struct{}, 1)}
 }
 
@@ -108,7 +108,7 @@ func (h *Heartbeat) post(ctx context.Context, path string, body any) (httpx.Repl
 func (h *Heartbeat) register(ctx context.Context) bool {
 	// Not registering beats claiming 0: the coordinator would take this node
 	// for an empty one.
-	maxVersion, err := h.MaxVersion()
+	stats, err := h.Store.Stats()
 	if err != nil {
 		h.failed(fmt.Sprintf("cannot register: reading the store failed: %v", err))
 		return false
@@ -117,8 +117,9 @@ func (h *Heartbeat) register(ctx context.Context) bool {
 		"node_id":     h.Config.NodeID,
 		"shard":       h.Config.Shard,
 		"url":         h.Config.NodeURL,
-		"store_id":    h.StoreID,
-		"max_version": maxVersion,
+		"store_id":    h.Store.ID(),
+		"max_version": stats.MaxVersion,
+		"writes":      h.Store.Writes(),
 	}
 	var reply httpx.Reply
 	for range 2 {
@@ -167,7 +168,8 @@ func newGeneration(reply httpx.Reply) (int64, bool) {
 }
 
 func (h *Heartbeat) heartbeat(ctx context.Context) {
-	reply, err := h.post(ctx, "/internal/nodes/heartbeat", map[string]any{"node_id": h.Config.NodeID})
+	reply, err := h.post(ctx, "/internal/nodes/heartbeat",
+		map[string]any{"node_id": h.Config.NodeID, "store_id": h.Store.ID(), "writes": h.Store.Writes()})
 	if err != nil {
 		h.failed(fmt.Sprintf("heartbeat failed: %v", err))
 		return
