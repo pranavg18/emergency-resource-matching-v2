@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pranavg18/emergency-resource-matching-v2/internal/httpx"
+	"github.com/pranavg18/emergency-resource-matching-v2/internal/store"
 )
 
 const (
@@ -29,14 +30,15 @@ const (
 //   - A coordinator takes a node only once the node refuses all earlier ones.
 //     It answers the first registration with its generation; the node saves
 //     that and registers again.
+//   - It also says if this database must have counted more changes than it has.
+//     Then the disk is an older copy; it gets a new id and registers with that.
 //   - Any other failure is logged once and retried; the node keeps serving.
 type Heartbeat struct {
-	Config     Config
-	Client     *http.Client
-	Gate       *Gate
-	StoreID    string
-	MaxVersion func() (int64, error)
-	Logger     *slog.Logger
+	Config Config
+	Client *http.Client
+	Gate   *Gate
+	Store  *store.Store
+	Logger *slog.Logger
 
 	again      chan struct{} // see Again
 	registered bool
@@ -55,8 +57,8 @@ func (h *Heartbeat) Again() {
 }
 
 // NewHeartbeat returns a loop that has not started yet.
-func NewHeartbeat(cfg Config, client *http.Client, gate *Gate, storeID string, maxVersion func() (int64, error), logger *slog.Logger) *Heartbeat {
-	return &Heartbeat{Config: cfg, Client: client, Gate: gate, StoreID: storeID, MaxVersion: maxVersion, Logger: logger,
+func NewHeartbeat(cfg Config, client *http.Client, gate *Gate, st *store.Store, logger *slog.Logger) *Heartbeat {
+	return &Heartbeat{Config: cfg, Client: client, Gate: gate, Store: st, Logger: logger,
 		again: make(chan struct{}, 1)}
 }
 
@@ -108,7 +110,7 @@ func (h *Heartbeat) post(ctx context.Context, path string, body any) (httpx.Repl
 func (h *Heartbeat) register(ctx context.Context) bool {
 	// Not registering beats claiming 0: the coordinator would take this node
 	// for an empty one.
-	maxVersion, err := h.MaxVersion()
+	stats, err := h.Store.Stats()
 	if err != nil {
 		h.failed(fmt.Sprintf("cannot register: reading the store failed: %v", err))
 		return false
@@ -117,21 +119,16 @@ func (h *Heartbeat) register(ctx context.Context) bool {
 		"node_id":     h.Config.NodeID,
 		"shard":       h.Config.Shard,
 		"url":         h.Config.NodeURL,
-		"store_id":    h.StoreID,
-		"max_version": maxVersion,
+		"max_version": stats.MaxVersion,
 	}
 	var reply httpx.Reply
-	for range 2 {
-		body["generation"] = h.Gate.Current()
-		if reply, err = h.post(ctx, "/internal/nodes/register", body); err != nil {
-			h.failed(fmt.Sprintf("cannot register with coordinator: %v", err))
-			return false
+	for again, tries := true, 0; again && tries < 4; tries++ {
+		id := h.Store.ID()
+		body["generation"], body["store_id"], body["writes"] = h.Gate.Current(), id, h.Store.Writes()
+		if reply, err = h.post(ctx, "/internal/nodes/register", body); err == nil {
+			again, err = h.comply(reply, id)
 		}
-		newer, ok := newGeneration(reply)
-		if !ok {
-			break
-		}
-		if err := h.Gate.Admit(newer); err != nil {
+		if err != nil {
 			h.failed(fmt.Sprintf("cannot register with coordinator: %v", err))
 			return false
 		}
@@ -154,20 +151,32 @@ func (h *Heartbeat) register(ctx context.Context) bool {
 	return true
 }
 
-// newGeneration reads a refusal that asks the node to save a generation first.
-func newGeneration(reply httpx.Reply) (int64, bool) {
+// comply does what the coordinator asks for before it takes a node, and
+// returns whether to register again.
+func (h *Heartbeat) comply(reply httpx.Reply, storeID string) (again bool, err error) {
 	var body struct {
 		Error struct {
 			Code       string `json:"code"`
 			Generation int64  `json:"generation"`
+			Writes     int64  `json:"writes"`
 		} `json:"error"`
 	}
-	ok := reply.Status == http.StatusConflict && json.Unmarshal(reply.Body, &body) == nil && body.Error.Code == "NEW_GENERATION"
-	return body.Error.Generation, ok
+	if reply.Status != http.StatusConflict || json.Unmarshal(reply.Body, &body) != nil {
+		return false, nil
+	}
+	switch body.Error.Code {
+	case "NEW_GENERATION":
+		return true, h.Gate.Admit(body.Error.Generation)
+	case "OLDER_COPY":
+		_, err := renewOlderCopy(h.Store, storeID, body.Error.Writes, h.Logger)
+		return true, err
+	}
+	return false, nil
 }
 
 func (h *Heartbeat) heartbeat(ctx context.Context) {
-	reply, err := h.post(ctx, "/internal/nodes/heartbeat", map[string]any{"node_id": h.Config.NodeID})
+	reply, err := h.post(ctx, "/internal/nodes/heartbeat",
+		map[string]any{"node_id": h.Config.NodeID, "store_id": h.Store.ID(), "writes": h.Store.Writes()})
 	if err != nil {
 		h.failed(fmt.Sprintf("heartbeat failed: %v", err))
 		return

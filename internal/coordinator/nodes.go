@@ -71,6 +71,7 @@ func (n *Nodes) call(ctx context.Context, method string, node NodeInfo, path str
 	header.Set(contract.GenerationHeader, strconv.FormatInt(n.Generation, 10))
 	if node.StoreID != "" {
 		header.Set(contract.StoreHeader, node.StoreID)
+		header.Set(contract.WritesHeader, strconv.FormatInt(node.Writes, 10))
 	}
 	reply, err := httpx.Call(ctx, n.Client, method, target, header, body, timeout)
 	if err != nil {

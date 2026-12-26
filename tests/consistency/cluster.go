@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -88,6 +89,31 @@ func (p *Process) Thaw()   { p.signal(syscall.SIGCONT); p.frozen.Store(false) }
 // Wipe gives a process that is down an empty disk.
 func (p *Process) Wipe() error {
 	return errors.Join(os.RemoveAll(p.Dir), os.MkdirAll(p.Dir, 0o755))
+}
+
+// Backup copies the disk as it is at one moment, as a volume snapshot does.
+func (p *Process) Backup() error {
+	p.Freeze()
+	defer p.Thaw()
+	return errors.Join(os.RemoveAll(p.Dir+".backup"), os.CopyFS(p.Dir+".backup", os.DirFS(p.Dir)))
+}
+
+// Lose gives a process that is down an empty disk, and SetBack the one from the
+// last Backup. Its right disk is kept for GiveBack.
+func (p *Process) Lose() error {
+	return errors.Join(p.setAside(), os.MkdirAll(p.Dir, 0o755))
+}
+
+func (p *Process) SetBack() error {
+	return errors.Join(p.setAside(), os.Rename(p.Dir+".backup", p.Dir))
+}
+
+func (p *Process) setAside() error {
+	return errors.Join(os.RemoveAll(p.Dir+".right"), os.Rename(p.Dir, p.Dir+".right"))
+}
+
+func (p *Process) GiveBack() error {
+	return errors.Join(os.RemoveAll(p.Dir), os.Rename(p.Dir+".right", p.Dir))
 }
 
 // Cluster is three coordinators, or one, and two storage nodes for each of the
@@ -262,7 +288,8 @@ func (p *Process) URL() string { return "http://127.0.0.1:" + p.Port }
 
 // view is the reply to GET /cluster.
 type view struct {
-	Shards []struct {
+	Generation int64 `json:"generation"`
+	Shards     []struct {
 		Primary string   `json:"primary"`
 		InSync  []string `json:"in_sync"`
 		Nodes   []struct {
@@ -357,18 +384,62 @@ func (c *Cluster) Whole() bool {
 	return true
 }
 
+// WaitsFor reports whether a shard waits for a node's right disk: nobody else
+// has every confirmed write, and it is back with another disk.
+func (c *Cluster) WaitsFor(n *Process) bool {
+	v, ok := c.View()
+	if !ok {
+		return false
+	}
+	for _, shard := range v.Shards {
+		if shard.Primary == "" && len(shard.InSync) == 1 && shard.InSync[0] == n.Name {
+			return len(shard.Nodes) == 2 && shard.Nodes[0].State == "SYNCING" && shard.Nodes[1].State == "SYNCING"
+		}
+	}
+	return false
+}
+
 // records counts what a node holds, deleted records included.
 func (c *Cluster) records(p *Process) int {
+	digest, ok := c.digest(p)
+	if !ok {
+		return -1
+	}
+	return len(digest)
+}
+
+// digest is the version and the hash of everything a node holds.
+func (c *Cluster) digest(p *Process) (map[string]string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	status, raw := c.Call(ctx, http.MethodGet, p.URL()+"/internal/sync/digest", nil)
-	var digest struct {
+	var answer struct {
 		Entries map[string]json.RawMessage `json:"entries"`
 	}
-	if status != http.StatusOK || json.Unmarshal(raw, &digest) != nil {
-		return -1
+	if status != http.StatusOK || json.Unmarshal(raw, &answer) != nil {
+		return nil, false
 	}
-	return len(digest.Entries)
+	digest := map[string]string{}
+	for key, entry := range answer.Entries {
+		digest[key] = string(entry)
+	}
+	return digest, true
+}
+
+// Surpassed waits until the coordinators must know that a node has got further
+// than it was with old. They learn of it with a heartbeat, and the leader saves
+// it within a second, so one leader has to stay that long after a change.
+func (c *Cluster) Surpassed(ctx context.Context, p *Process, old map[string]string, limit time.Duration) bool {
+	return c.await(ctx, limit, func() bool {
+		now, ok := c.digest(p)
+		if !ok || maps.Equal(now, old) {
+			return false
+		}
+		before, ok := c.View()
+		time.Sleep(2 * time.Second)
+		after, still := c.View()
+		return ok && still && before.Generation == after.Generation
+	}) == nil
 }
 
 var errNotThere = errors.New("it did not happen in time")

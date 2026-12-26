@@ -127,17 +127,20 @@ type Syncer struct {
 	Client *http.Client
 }
 
-// Source is the node to copy from. If it has another database by now, it may be
-// empty, and a copy of it would wipe this one. StoreID may be "" if unknown.
+// Source is the node to copy from. If it has another database by now, or an
+// older copy, it may lack records, and a copy of it would wipe them here too.
+// StoreID may be "" if unknown.
 type Source struct {
 	URL     string // no trailing slash
 	StoreID string
+	Writes  int64 // what that database has counted at least
 }
 
 func (s *Syncer) get(ctx context.Context, source Source, path string) (httpx.Reply, error) {
 	rawURL, header := source.URL+path, http.Header{}
 	if source.StoreID != "" {
 		header.Set(contract.StoreHeader, source.StoreID)
+		header.Set(contract.WritesHeader, strconv.FormatInt(source.Writes, 10))
 	}
 	reply, err := httpx.Call(ctx, s.Client, http.MethodGet, rawURL, header, nil, SourceTimeout)
 	if err != nil {

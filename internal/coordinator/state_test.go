@@ -72,7 +72,7 @@ func (*sink) Close() error  { return nil }
 func (*sink) Cancel() error { return nil }
 
 func TestASnapshotRestoresTheState(t *testing.T) {
-	want := SavedState{Generation: 5, InSync: [][]string{{"s0-a"}, {}, {}}, Stores: map[string]string{"s0-a": "x"}, URLs: map[string]string{"s0-a": "http://a"}}
+	want := SavedState{Generation: 5, InSync: [][]string{{"s0-a"}, {}, {}}, Stores: map[string]string{"s0-a": "x"}, URLs: map[string]string{"s0-a": "http://a"}, Writes: map[string]int64{"s0-a": 12}}
 	shot, err := (&machine{state: want}).Snapshot()
 	if err != nil {
 		t.Fatal(err)

@@ -134,6 +134,103 @@ func TestAFileWithoutAnIDGetsOneAndKeepsItsRows(t *testing.T) {
 	}
 }
 
+// Exactly the changes of records are counted, in every way there is to make one.
+func TestEveryChangeIsCounted(t *testing.T) {
+	s := open(t)
+	one := int64(1)
+	row := func(version int64) Record {
+		return Record{Key: keyOf(2), Value: "{}", Version: version, UpdatedAt: "2026-01-01T00:00:00.000Z"}
+	}
+	for _, step := range []struct {
+		name   string
+		do     func() error
+		counts int64
+	}{
+		{"put", func() error { _, err := s.Put(key, "{}", nil); return err }, 1},
+		{"put at the right version", func() error { _, err := s.Put(key, "{}", &one); return err }, 1},
+		{"put at the wrong version", func() error { _, err := s.Put(key, "{}", &one); return err }, 0},
+		{"delete", func() error { _, err := s.Delete(key, nil); return err }, 1},
+		{"delete again", func() error { _, err := s.Delete(key, nil); return err }, 0},
+		{"replica", func() error { _, _, err := s.ApplyReplica(row(3)); return err }, 1},
+		{"replica, held already", func() error { _, _, err := s.ApplyReplica(row(3)); return err }, 0},
+		{"sync, older and skipped", func() error { _, err := s.Overwrite(row(2), false); return err }, 0},
+		{"sync, older and exact", func() error { _, err := s.Overwrite(row(2), true); return err }, 1},
+		{"remove", func() error { return s.Remove(keyOf(2)) }, 1},
+		{"generation", func() error { return s.SaveGeneration(7) }, 0},
+	} {
+		before := s.Writes()
+		_ = step.do() // some are refused on purpose
+		if got := s.Writes() - before; got != step.counts {
+			t.Errorf("%s counted as %d, want %d", step.name, got, step.counts)
+		}
+	}
+}
+
+// What a node says about itself after a restart, and what a backup says.
+func TestAnOlderCopyHasCountedLess(t *testing.T) {
+	path, backup := filepath.Join(t.TempDir(), FileName), filepath.Join(t.TempDir(), FileName)
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() { _, _ = s.Put(keyOf(i), "{}", nil) })
+	}
+	wg.Wait()
+	if _, err := s.db.Exec("VACUUM INTO ?", backup); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(key, "{}", nil); err != nil {
+		t.Fatal(err)
+	}
+	id := s.ID()
+	s.Close()
+	for file, want := range map[string]int64{path: 21, backup: 20} {
+		again, err := Open(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again.Writes() != want || again.ID() != id {
+			t.Errorf("%s: %d writes, id %q; want %d, %q", file, again.Writes(), again.ID(), want, id)
+		}
+		again.Close()
+	}
+}
+
+func TestRenewGivesOneNewID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(key, "{}", nil); err != nil {
+		t.Fatal(err)
+	}
+	old := s.ID()
+	var wg sync.WaitGroup
+	for range 10 { // several calls find out at once
+		wg.Go(func() {
+			if err := s.Renew(old); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	renewed := s.ID()
+	if err := s.Renew(old); err != nil || renewed == old || s.ID() != renewed {
+		t.Errorf("id %q, then %q, then %q (%v)", old, renewed, s.ID(), err)
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.ID() != renewed || s.Writes() != 1 {
+		t.Errorf("after a restart: id %q, %d writes", s.ID(), s.Writes())
+	}
+}
+
 func keyOf(i int) string { return fmt.Sprintf("request:00000000-0000-4000-8000-%012d", i) }
 
 func found(t *testing.T, s *Store, status string) []string {

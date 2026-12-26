@@ -60,6 +60,7 @@ func (l *Lead) start(ctx context.Context, cfg Config, timings *Metrics, logger *
 		Logger:      logger,
 	}
 	go detector.Run(ctx)
+	go registry.FollowWrites(ctx)
 	context.AfterFunc(ctx, syncer.Stop)
 	for _, url := range l.State.URLs {
 		go func() {

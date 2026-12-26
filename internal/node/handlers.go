@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -50,12 +51,51 @@ func (a *API) Routes() *httpx.Router {
 // own refuses a call meant for a database this node does not have.
 func (a *API) own(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if want := r.Header.Get(contract.StoreHeader); want != "" && want != a.Store.ID() {
-			fail(w, r, httpx.NewError(http.StatusConflict, "OTHER_STORE", "this node has another database than %q", want))
+		if err := a.checkStore(r); err != nil {
+			fail(w, r, err)
 			return
 		}
 		h(w, r)
 	}
+}
+
+func (a *API) checkStore(r *http.Request) error {
+	want := r.Header.Get(contract.StoreHeader)
+	if want == "" {
+		return nil
+	}
+	if want == a.Store.ID() {
+		text := r.Header.Get(contract.WritesHeader)
+		if text == "" {
+			return nil // from a version that does not count
+		}
+		least, ok := httpx.QueryInt(text)
+		if !ok {
+			return httpx.Invalid("%s must be an integer", contract.WritesHeader)
+		}
+		older, err := renewOlderCopy(a.Store, want, least, httpx.Logger(r.Context()))
+		if err != nil || !older {
+			return err
+		}
+		if a.Register != nil {
+			a.Register() // nobody knows the new id yet
+		}
+	}
+	return httpx.NewError(http.StatusConflict, "OTHER_STORE", "this node has another database than %q", want)
+}
+
+// renewOlderCopy checks a claim that the database id has counted at least so
+// many changes. If this one has not, it is an older copy of it. It then gets an
+// id of its own, and with that it is treated as what it is: a disk that lacks
+// something. The claim may have been on its way for long, and that is no harm,
+// because it is compared with what this database has counted now.
+func renewOlderCopy(st *store.Store, id string, least int64, logger *slog.Logger) (bool, error) {
+	writes := st.Writes()
+	if writes >= least {
+		return false, nil
+	}
+	logger.Error(fmt.Sprintf("this disk is an older copy: it has counted %d changes, but %d are known. It gets a new id and has to sync", writes, least))
+	return true, st.Renew(id)
 }
 
 // fail writes err as an error response; anything that is not already an
@@ -409,6 +449,13 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	sourceWrites := int64(0)
+	if body.Has("source_writes") {
+		if sourceWrites, ok = body.Int("source_writes", 0); !ok {
+			fail(w, r, httpx.Invalid("source_writes must be an integer >= 0"))
+			return
+		}
+	}
 	final := false
 	if body.Has("final") {
 		if final, ok = body.Bool("final"); !ok {
@@ -433,7 +480,7 @@ func (a *API) syncRun(w http.ResponseWriter, r *http.Request) {
 	}
 	// The pass carries on if the caller hangs up (see httpx.Wrap); the epoch
 	// fence decides whether its writes may land.
-	result, err := a.Syncer.Run(r.Context(), Source{URL: sourceURL, StoreID: sourceStore}, final, Pass{Generation: g, Epoch: epoch})
+	result, err := a.Syncer.Run(r.Context(), Source{URL: sourceURL, StoreID: sourceStore, Writes: sourceWrites}, final, Pass{Generation: g, Epoch: epoch})
 	var failed *SyncFailed
 	switch {
 	case errors.As(err, &failed):

@@ -178,7 +178,7 @@ func run(ctx context.Context, o options) (good bool, err error) {
 	}
 	fmt.Printf("Failures: %s\n", counted(happened))
 	if wrong == nil {
-		if wrong = c.await(ctx, time.Minute, c.Whole); wrong != nil {
+		if wrong = injector.Settle(ctx, time.Minute); wrong != nil {
 			wrong = fmt.Errorf("a minute after the last failure, not every copy is back: %w", wrong)
 		}
 	}

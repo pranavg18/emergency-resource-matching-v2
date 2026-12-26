@@ -126,16 +126,31 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	writes := int64(0)
+	if body.Has("writes") {
+		if writes, ok = body.Int("writes", 0); !ok {
+			reply(w, r, nil, httpx.Invalid("writes must be an integer >= 0"))
+			return
+		}
+	}
 	if err := a.checkGeneration(r, id, body); err != nil {
 		reply(w, r, nil, err)
 		return
 	}
 	node, err := a.Registry.Register(Registration{
 		NodeID: id, Shard: int(shard), URL: strings.TrimRight(url, "/"), StoreID: storeID, MaxVersion: maxVersion,
+		Writes: writes, Counts: body.Has("writes"),
 	})
 	var conflict *RegistryError
 	if errors.As(err, &conflict) {
 		reply(w, r, nil, httpx.Invalid("%s", conflict.Message))
+		return
+	}
+	var older *OlderCopy
+	if errors.As(err, &older) {
+		e := httpx.NewError(http.StatusConflict, "OLDER_COPY", "%s; give it a new store id, then register again", older)
+		e.Extra = map[string]any{"writes": older.Least}
+		reply(w, r, nil, e)
 		return
 	}
 	reply(w, r, map[string]any{
@@ -182,6 +197,15 @@ func (a *API) heartbeat(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		reply(w, r, nil, err)
 		return
+	}
+	if body.Has("writes") {
+		writes, valid := body.Int("writes", 0)
+		storeID, named := body.String("store_id")
+		if !valid || !named {
+			reply(w, r, nil, httpx.Invalid("writes must be an integer >= 0 and come with a store_id"))
+			return
+		}
+		a.Registry.Wrote(id, storeID, writes)
 	}
 	node, err := a.Registry.Heartbeat(id)
 	if errors.Is(err, ErrUnknownNode) {
