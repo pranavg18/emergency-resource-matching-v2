@@ -84,19 +84,23 @@ func (w *Workload) Run(ctx context.Context, seed uint64) {
 }
 
 // Finish writes and reads every record once more. Then the judge knows how
-// many versions of each there are.
+// many versions of each there are. The leader may still change meanwhile, so
+// both are tried again for a while.
 func (w *Workload) Finish() error {
 	c := &client{w: w, id: clients + 2*duels, rnd: rand.New(rand.NewPCG(1, 1)), known: map[string]int64{}}
 	for _, key := range w.keys {
 		done := false
-		for try := 0; try < 3 && !done; try++ {
-			done = c.put(key, anyVersion).Status == http.StatusOK
+		for end := time.Now().Add(20 * time.Second); !done && time.Now().Before(end); {
+			if c.put(key, anyVersion).Status == http.StatusOK {
+				op, answered := c.get(key)
+				done = answered && op.Status == http.StatusOK
+			}
+			if !done {
+				time.Sleep(200 * time.Millisecond)
+			}
 		}
 		if !done {
-			return fmt.Errorf("%s cannot be written although everything is back", key)
-		}
-		if op, ok := c.get(key); !ok || op.Status != http.StatusOK {
-			return fmt.Errorf("%s cannot be read although everything is back", key)
+			return fmt.Errorf("%s cannot be written and read although everything is back", key)
 		}
 	}
 	return nil
